@@ -874,6 +874,11 @@ public class LiveActivity extends PlaybackActivity implements TouchInput.Listene
     };
 
     @Override
+    protected boolean isLivePlayback() {
+        return true;
+    }
+
+    @Override
     protected void onPrepare() {
         setPlaybackMode();
         checkControl();

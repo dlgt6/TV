@@ -57,6 +57,9 @@ import com.fongmi.android.tv.player.audio.AudioSubtitleTranslation;
 import com.fongmi.android.tv.player.audio.AudioTranslationService;
 import com.fongmi.android.tv.player.audio.AudioTranslationService.Route;
 import com.fongmi.android.tv.player.effect.PlayerEffectManager;
+import com.fongmi.android.tv.player.nativeplayer.NativeLivePlayer;
+import com.fongmi.android.tv.player.nativeplayer.NativeLiveRoute;
+import com.fongmi.android.tv.player.nativeplayer.NeighborWarm;
 import com.fongmi.android.tv.player.effect.audio.AudioEffectBands;
 import com.fongmi.android.tv.player.engine.PlayerEngine;
 import com.fongmi.android.tv.player.engine.PlayerEngineFactory;
@@ -164,6 +167,10 @@ public class PlayerManager implements ParseCallback {
     @Nullable private Track originalPrimarySubtitle;
     @Nullable private Track originalSecondarySubtitle;
     private final PlaybackSpeedOverride speedOverride = new PlaybackSpeedOverride();
+    private final NativeLivePlayer nativeLive = new NativeLivePlayer();
+    @Nullable private PlayerView boundPlayerView;
+    private boolean nativeActive;
+    private long nativeAttempt;
     private long danmakuTimeOffsetMs;
 
     private long pendingStartPositionMs;
@@ -214,6 +221,8 @@ public class PlayerManager implements ParseCallback {
         speedOverride.clear();
         if (player != null) player.removeListener(listener);
         if (engine != null) engine.removeListener(engineListener);
+        nativeActive = false;
+        nativeLive.release();
         if (engine != null) engine.release();
         subtitleTranslation.retainPublications(List.of());
         engine = null;
@@ -1948,7 +1957,8 @@ public class PlayerManager implements ParseCallback {
     }
 
     public void play() {
-        player.play();
+        if (nativeActive) nativeLive.play();
+        else player.play();
         // Pressing play is also an auto-start trigger: a playback
         // that reached STATE_READY while paused (or before speech
         // settings were saved) must not depend on a later
@@ -1957,7 +1967,8 @@ public class PlayerManager implements ParseCallback {
     }
 
     public void pause() {
-        player.pause();
+        if (nativeActive) nativeLive.pause();
+        else player.pause();
     }
 
     public void stop() {
@@ -1978,6 +1989,7 @@ public class PlayerManager implements ParseCallback {
     }
 
     private void stopPlayback(boolean episodeTransition) {
+        stopNativeLive();
         playbackReporter.clear();
         startupTimeout.cancel();
         advanceSubtitleSelectionRevision();
@@ -2105,6 +2117,8 @@ public class PlayerManager implements ParseCallback {
     }
 
     public void bindPlayerView(PlayerView playerView) {
+        boundPlayerView = playerView;
+        if (nativeActive) nativeLive.attach(playerView);
         if (engine != null) engine.bindPlayerView(playerView);
         liveSubtitleOverlay.bind(playerView);
         // Returning to an already-ready playback (e.g. after saving
@@ -2326,12 +2340,66 @@ public class PlayerManager implements ParseCallback {
         }
         prepareMediaStart(newMedia, newContent);
         if (newMedia) playbackReporter.bind(spec.getPlaybackReporter(), spec.getKey());
+        if (prepare && startNativeLive()) {
+            notifyDanmakuSourceChanged();
+            callback.onPrepare();
+            return;
+        }
+        stopNativeLive();
         loadMediaItem(startPositionMs, newMedia, prepare, playWhenReady);
         notifyDanmakuSourceChanged();
         if (prepare) {
             watchPreparation(timeout);
             callback.onPrepare();
         }
+    }
+
+    /**
+     * Live TS/AVS2 zap: system player (firmware private decode)
+     * first, silent Exo fallback on failure/no picture. The native
+     * instance and surface are kept across zaps (park on switch).
+     */
+    private boolean startNativeLive() {
+        if (!NativeLiveRoute.eligible(spec) || boundPlayerView == null) return false;
+        if (!nativeLive.attach(boundPlayerView)) return false;
+        nativeActive = true;
+        long attempt = ++nativeAttempt;
+        player.stop();
+        callback.onNativeStateChanged(Player.STATE_BUFFERING);
+        nativeLive.start(App.get(), spec.getUrl(), spec.getHeaders(), new NativeLivePlayer.Callback() {
+            @Override
+            public void onRenderingStart() {
+                if (attempt != nativeAttempt || !nativeActive) return;
+                startupTimeout.cancel();
+                refreshAttempted = false;
+                callback.onNativeStateChanged(Player.STATE_READY);
+            }
+
+            @Override
+            public void onFailure(boolean serverDied) {
+                if (attempt != nativeAttempt || !nativeActive) return;
+                nativeActive = false;
+                Log.w("NativeLive", "falling back to Exo, no error card");
+                loadMediaItem(C.TIME_UNSET, true, true, true);
+                watchPreparation(startupTimeoutMs);
+            }
+        });
+        return true;
+    }
+
+    private void stopNativeLive() {
+        if (!nativeActive) return;
+        nativeActive = false;
+        nativeAttempt++;
+        nativeLive.park();
+    }
+
+    public boolean isNativeLiveActive() {
+        return nativeActive;
+    }
+
+    public void warmNeighbor(String url) {
+        NeighborWarm.warm(url);
     }
 
     private void prepareMediaStart(boolean newMedia, boolean newContent) {
@@ -2465,6 +2533,9 @@ public class PlayerManager implements ParseCallback {
         }
 
         void onPrepare();
+
+        default void onNativeStateChanged(int state) {
+        }
 
         void onTracksChanged();
 

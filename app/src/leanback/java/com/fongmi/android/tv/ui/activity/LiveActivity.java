@@ -519,6 +519,11 @@ public class LiveActivity extends PlaybackActivity implements GroupAdapter.OnCli
     };
 
     @Override
+    protected boolean isLivePlayback() {
+        return true;
+    }
+
+    @Override
     protected void onPrepare() {
         setPlaybackMode();
     }
@@ -1039,6 +1044,19 @@ public class LiveActivity extends PlaybackActivity implements GroupAdapter.OnCli
         mChannel = channel;
         setArtwork();
         showInfo();
+        warmNeighbors(channel);
+    }
+
+    private void warmNeighbors(Channel channel) {
+        if (mGroup == null || service() == null) return;
+        java.util.List<Channel> channels = mGroup.getChannel();
+        int index = channels.indexOf(channel);
+        if (index < 0) return;
+        App.post(() -> {
+            if (service() == null) return;
+            if (index > 0) player().warmNeighbor(channels.get(index - 1).getCurrent());
+            if (index + 1 < channels.size()) player().warmNeighbor(channels.get(index + 1).getCurrent());
+        }, 1_500);
     }
 
     @Override

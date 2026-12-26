@@ -827,8 +827,13 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         boolean parse = result.needParse() || useParse;
         PlaySpec spec = parse ? PlaySpec.fromParse(result, key, metadata) : PlaySpec.from(result, key, metadata);
         spec.setEnding(endingDurationMs()).setInitialSpeed(initialPlaybackSpeed());
+        spec.setLive(isLivePlayback());
         if (parse) player().parse(spec, result, useParse, startPositionMs);
         else player().start(spec, timeout, startPositionMs);
+    }
+
+    protected boolean isLivePlayback() {
+        return false;
     }
 
     protected long endingDurationMs() {
@@ -1299,6 +1304,13 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
                 if (shouldPausePlayback()) pausePlayback();
             }
             updatePlaybackPlayerState();
+        }
+
+        @Override
+        public void onNativeStateChanged(int state) {
+            if (!isNativePlaybackOwner()) return;
+            if (state == Player.STATE_READY) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            PlaybackActivity.this.onStateChanged(state);
         }
 
         @Override

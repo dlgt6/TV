@@ -50,6 +50,7 @@ public class PlaySpec {
     private Timeshift timeshift;
     private String rtspRange;
     private long endingMs;
+    private boolean live;
     private Float initialSpeed;
     @Nullable private PlaybackReporter.Target playbackReporter;
     @Nullable private MediaEdition isoEdition;
@@ -100,6 +101,15 @@ public class PlaySpec {
     @Nullable
     public PlaybackReporter.Target getPlaybackReporter() {
         return playbackReporter;
+    }
+
+    public boolean isLive() {
+        return live;
+    }
+
+    public PlaySpec setLive(boolean live) {
+        this.live = live;
+        return this;
     }
 
     public String getKey() {
