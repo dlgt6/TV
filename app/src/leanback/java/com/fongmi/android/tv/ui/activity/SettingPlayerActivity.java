@@ -39,6 +39,7 @@ public class SettingPlayerActivity extends BaseActivity implements UaListener, B
         setVisible();
         updateEngine();
         mBinding.engine.requestFocus();
+        mBinding.nativeLiveText.setText(Setting.getSwitch(PlayerSetting.isNativeLive()));
         mBinding.adblockText.setText(Setting.getSwitch(Setting.isAdblock()));
         mBinding.bufferText.setText(String.valueOf(PlayerSetting.getBuffer()));
         mBinding.backgroundText.setText(Setting.getSwitch(PlayerSetting.isBackgroundOn()));
@@ -47,6 +48,7 @@ public class SettingPlayerActivity extends BaseActivity implements UaListener, B
     @Override
     protected void initEvent() {
         mBinding.engine.setOnClickListener(this::setEngine);
+        mBinding.nativeLive.setOnClickListener(this::setNativeLive);
         mBinding.output.setOnClickListener(this::onOutputSetting);
         mBinding.adblock.setOnClickListener(this::setAdblock);
         mBinding.mpvConf.setOnClickListener(this::onMpvConf);
@@ -64,8 +66,10 @@ public class SettingPlayerActivity extends BaseActivity implements UaListener, B
         if (PlayerSetting.isBackgroundPiP()) PlayerSetting.putBackground(1);
         mBinding.buffer.setVisibility(exo ? View.VISIBLE : View.GONE);
         mBinding.mpvConf.setVisibility(exo ? View.GONE : View.VISIBLE);
-        mBinding.engine.setNextFocusDownId(exo ? R.id.output : R.id.mpvConf);
-        int nextFocusUpId = exo ? R.id.engine : R.id.mpvConf;
+        mBinding.engine.setNextFocusDownId(R.id.nativeLive);
+        mBinding.nativeLive.setNextFocusDownId(exo ? R.id.output : R.id.mpvConf);
+        mBinding.mpvConf.setNextFocusUpId(R.id.nativeLive);
+        int nextFocusUpId = exo ? R.id.nativeLive : R.id.mpvConf;
         mBinding.output.setNextFocusUpId(nextFocusUpId);
         mBinding.preload.setNextFocusUpId(nextFocusUpId);
         mBinding.danmaku.setNextFocusUpId(nextFocusUpId);
@@ -81,6 +85,11 @@ public class SettingPlayerActivity extends BaseActivity implements UaListener, B
         PlayerSetting.putEngine(index);
         updateEngine();
         setVisible();
+    }
+
+    private void setNativeLive(View view) {
+        PlayerSetting.putNativeLive(!PlayerSetting.isNativeLive());
+        mBinding.nativeLiveText.setText(Setting.getSwitch(PlayerSetting.isNativeLive()));
     }
 
     private void onMpvConf(View view) {

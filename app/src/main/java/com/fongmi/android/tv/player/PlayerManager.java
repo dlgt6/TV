@@ -2360,6 +2360,7 @@ public class PlayerManager implements ParseCallback {
      * instance and surface are kept across zaps (park on switch).
      */
     private boolean startNativeLive() {
+        if (!PlayerSetting.isNativeLive()) return false;
         if (!NativeLiveRoute.eligible(spec) || boundPlayerView == null) return false;
         if (!nativeLive.attach(boundPlayerView)) return false;
         nativeActive = true;
@@ -2399,6 +2400,7 @@ public class PlayerManager implements ParseCallback {
     }
 
     public void warmNeighbor(String url) {
+        if (!PlayerSetting.isNativeLive()) return;
         NeighborWarm.warm(url);
     }
 

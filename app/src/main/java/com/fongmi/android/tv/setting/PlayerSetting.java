@@ -94,6 +94,17 @@ public class PlayerSetting {
         return androidx.media3.exoplayer.DecoderMode.getSupportedModes(trackType).contains(mode);
     }
 
+    /** Live AVS2/TS zap tries the system player (firmware private
+     * decode, e.g. TCL) before Exo. Default on; off goes straight
+     * to the selected engine. */
+    public static boolean isNativeLive() {
+        return Prefers.getBoolean("native_live_system_player", true);
+    }
+
+    public static void putNativeLive(boolean nativeLive) {
+        Prefers.put("native_live_system_player", nativeLive);
+    }
+
     public static boolean isDebug() {
         return Prefers.getBoolean("player_debug");
     }

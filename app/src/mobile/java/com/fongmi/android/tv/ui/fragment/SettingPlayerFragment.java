@@ -42,6 +42,7 @@ public class SettingPlayerFragment extends BaseFragment implements UaListener, B
     protected void initView() {
         setVisible();
         updateEngine();
+        mBinding.nativeLiveText.setText(Setting.getSwitch(PlayerSetting.isNativeLive()));
         mBinding.adblockText.setText(Setting.getSwitch(Setting.isAdblock()));
         mBinding.bufferText.setText(String.valueOf(PlayerSetting.getBuffer()));
         mBinding.backgroundText.setText((background = ResUtil.getStringArray(R.array.select_background))[PlayerSetting.getBackground()]);
@@ -50,6 +51,7 @@ public class SettingPlayerFragment extends BaseFragment implements UaListener, B
     @Override
     protected void initEvent() {
         mBinding.engine.setOnClickListener(this::setEngine);
+        mBinding.nativeLive.setOnClickListener(this::setNativeLive);
         mBinding.output.setOnClickListener(this::onOutput);
         mBinding.adblock.setOnClickListener(this::setAdblock);
         mBinding.mpvConf.setOnClickListener(this::onMpvConf);
@@ -74,6 +76,11 @@ public class SettingPlayerFragment extends BaseFragment implements UaListener, B
         PlayerSetting.putEngine(index);
         updateEngine();
         setVisible();
+    }
+
+    private void setNativeLive(View view) {
+        PlayerSetting.putNativeLive(!PlayerSetting.isNativeLive());
+        mBinding.nativeLiveText.setText(Setting.getSwitch(PlayerSetting.isNativeLive()));
     }
 
     private void onMpvConf(View view) {
