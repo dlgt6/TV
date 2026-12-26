@@ -63,7 +63,7 @@
 
     <string name="translation_local_speech_disabled">Local speech translation is off. Turn it on to translate speech on this device, no subtitles needed.</string>
 
-    <string name="local_speech_title">Realtime speech subtitles and translation</string>
+    <string name="local_speech_title">Live translation</string>
     <string name="local_speech_description">Recognize the playing audio on this device and show realtime subtitles, optionally translated. Save and apply, then playback (VOD and live) starts recognition automatically; the Exo engine is required (mpv, audio passthrough and tunneling provide no PCM).</string>
     <string name="local_speech_enable">Enable playback audio recognition</string>
     <string name="local_speech_choose_source">Choose recognition language</string>
