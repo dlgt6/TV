@@ -872,6 +872,11 @@ public class PlaybackService extends MediaLibraryService implements MediaLibrary
     }
 
     @Override
+    public void onNativeStateChanged(int state) {
+        playerCallbacks.forEach(callback -> callback.onNativeStateChanged(state));
+    }
+
+    @Override
     public void onTracksChanged() {
         playerCallbacks.forEach(PlayerCallback::onTracksChanged);
     }
@@ -1038,6 +1043,9 @@ public class PlaybackService extends MediaLibraryService implements MediaLibrary
         }
 
         default void onPrepare() {
+        }
+
+        default void onNativeStateChanged(int state) {
         }
 
         default void onTracksChanged() {
