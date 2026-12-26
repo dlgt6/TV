@@ -29,6 +29,8 @@ public final class AudioTranslationSetting {
     private static final String SOURCE_LANGUAGE_PACK = "source_language_pack";
     private static final String TRANSLATION_BACKEND = "translation_backend";
     private static final String SUBTITLE_DISPLAY_MODE = "subtitle_display_mode";
+    /** One-time migration marker: live voice translation defaults off (27 Dec 2026). */
+    private static final String LIVE_TRANSLATION_DEFAULT_OFF_MIGRATED = "live_translation_default_off_migrated_v1";
 
     /** Recognition language packs offered by the local speech settings. */
     public static final List<String> SOURCE_LANGUAGE_PACKS = List.of("zh", "yue", "de", "en", "fr", "es", "ja", "ko", "zh-en");
@@ -404,6 +406,20 @@ public final class AudioTranslationSetting {
     }
 
     private static SharedPreferences preferences() {
-        return App.get().getSharedPreferences("audio_translation_service", Context.MODE_PRIVATE);
+        SharedPreferences values = App.get().getSharedPreferences("audio_translation_service", Context.MODE_PRIVATE);
+        // Owner (27 Dec 2026): live voice translation is off by
+        // default. A new install already defaults off (see
+        // resolveOption); an earlier install that saved local speech
+        // recognition on is turned off once here, on the first access
+        // after the update, and turning it on afterwards stays on
+        // (the marker is written in the same edit, before any later
+        // putEnabled can store an explicit true).
+        if (!values.contains(LIVE_TRANSLATION_DEFAULT_OFF_MIGRATED)) {
+            values.edit()
+                    .putString(enabledKey(AudioTranslationService.LOCAL), Boolean.toString(false))
+                    .putBoolean(LIVE_TRANSLATION_DEFAULT_OFF_MIGRATED, true)
+                    .apply();
+        }
+        return values;
     }
 }
