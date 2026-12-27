@@ -8,6 +8,7 @@ import com.github.catvod.utils.RuntimeModule;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
@@ -29,9 +30,11 @@ public class Proxy implements Process {
     @Override
     public Response doResponse(IHTTPSession session, String url, Map<String, String> files) {
         try {
-            Map<String, String> params = session.getParms();
-            params.putAll(session.getHeaders());
+            // Query parameters win: headers and uploaded-file fields must not
+            // override routing keys such as siteKey/do from the proxy URL.
+            Map<String, String> params = new HashMap<>(session.getHeaders());
             params.putAll(files);
+            params.putAll(session.getParms());
             return createResponse(BaseLoader.get().proxy(params));
         } catch (Throwable e) {
             RuntimeModule.MissingException missing = RuntimeModule.MissingException.find(e);

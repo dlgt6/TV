@@ -8,9 +8,7 @@ import com.fongmi.android.tv.utils.UrlUtil;
 import com.github.catvod.crawler.Spider;
 import com.github.catvod.net.Download;
 import com.github.catvod.net.Net;
-import com.github.catvod.net.NetOptions;
 import com.github.catvod.net.NetTrace;
-import com.github.catvod.utils.Crypto;
 import com.github.catvod.utils.Path;
 import com.github.catvod.utils.RuntimeModule;
 import com.github.catvod.utils.Task;
@@ -392,25 +390,21 @@ public final class SpiderTestSession implements AutoCloseable {
                 download = cancellation;
                 file = target;
             }
-            String[] parts = jar.split(";md5;", 2);
-            String url = parts[0];
+            JarLoader.JarSpec spec = JarLoader.parseSpec(jar);
+            String url = spec.url();
             if (url.startsWith("assets")) url = UrlUtil.convert(url);
             if (url.startsWith("http://") || url.startsWith("https://")) Download.create(url, target).get(cancellation, null);
             else if (url.startsWith("file://")) Files.copy(Path.local(url).toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
             else throw new IllegalArgumentException("Use an HTTP or file JAR URL");
             requireOpen();
-            if (parts.length == 2) verifyJar(client, target, parts[1].trim());
+            verifyJar(target, spec);
             return target;
         }
 
-        private void verifyJar(Net client, File target, String expected) throws IOException {
-            if (expected.startsWith("http://") || expected.startsWith("https://")) {
-                Net.Result result = client.request(expected, new NetOptions());
-                if (result.error != null) throw new IOException(result.error);
-                if ((Integer) result.code < 200 || (Integer) result.code >= 300) throw new IOException("MD5 HTTP " + result.code);
-                expected = result.text().trim();
-            }
-            if (!expected.isEmpty() && !Crypto.equals(target, expected)) throw new IOException("JAR MD5 mismatch");
+        private void verifyJar(File target, JarLoader.JarSpec spec) throws IOException {
+            if (!spec.hasDigest() || spec.matches(target)) return;
+            target.delete();
+            throw new IOException(spec.mismatchMessage());
         }
 
         void close() {

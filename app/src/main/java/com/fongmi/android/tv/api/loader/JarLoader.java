@@ -9,7 +9,6 @@ import com.fongmi.android.tv.utils.UrlUtil;
 import com.github.catvod.crawler.Spider;
 import com.github.catvod.net.Download;
 import com.github.catvod.net.Net;
-import com.github.catvod.net.OkHttp;
 import com.github.catvod.utils.Crypto;
 import com.github.catvod.utils.Local;
 import com.github.catvod.utils.Path;
@@ -19,6 +18,7 @@ import org.json.JSONObject;
 
 import java.io.Closeable;
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -29,7 +29,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.TreeSet;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -64,7 +63,7 @@ public class JarLoader extends SpiderLoader {
     }
 
     private void load(String key, File file) {
-        if (Thread.interrupted()) return;
+        if (Thread.currentThread().isInterrupted()) throw new CancellationException("Spider JAR load cancelled");
         if (!Path.exists(file) || !file.setReadOnly()) return;
         String cachePath = Path.jar().getAbsolutePath();
         DexClassLoader loader = new DexClassLoader(file.getAbsolutePath(), cachePath, cachePath, RuntimeModule.getSpiderClassLoader());
@@ -119,13 +118,93 @@ public class JarLoader extends SpiderLoader {
     }
 
     private void loadJar(String key, String jar) {
-        String[] texts = jar.split(";md5;");
-        String md5 = texts.length > 1 ? texts[1].trim() : "";
-        if (md5.startsWith("http")) md5 = OkHttp.string(md5).trim();
-        jar = texts[0];
-        if (!md5.isEmpty() && Crypto.equals(Path.jar(jar), md5)) load(key, Path.jar(jar));
-        else if (jar.startsWith("http")) load(key, Download.create(jar, Path.jar(jar)).get());
-        else if (jar.startsWith("file")) load(key, Path.local(jar));
+        JarSpec spec;
+        try {
+            spec = parseSpec(jar);
+        } catch (IllegalArgumentException e) {
+            throw new SpiderLoadException(e);
+        }
+        String url = spec.url();
+        if (spec.hasDigest() && url.startsWith("http") && spec.matches(Path.jar(url))) {
+            load(key, Path.jar(url));
+        } else if (url.startsWith("http")) {
+            File downloaded = Download.create(url, Path.jar(url)).get();
+            if (spec.hasDigest() && !spec.matches(downloaded)) {
+                downloaded.delete();
+                throw new SpiderLoadException(new IllegalStateException(spec.mismatchMessage()));
+            }
+            load(key, downloaded);
+        } else if (url.startsWith("file")) {
+            File local = Path.local(url);
+            // A local file is the user's own; reject a mismatch without deleting it.
+            if (spec.hasDigest() && !spec.matches(local)) throw new SpiderLoadException(new IllegalStateException(spec.mismatchMessage()));
+            load(key, local);
+        }
+    }
+
+    // A JAR reference may carry ";md5;<hex>" and/or ";sha256;<hex>" after the
+    // URL. SHA-256 wins when both are present. A digest fetched from a remote
+    // URL proves nothing about the JAR, so it is rejected instead of trusted.
+    // No digest keeps the existing behaviour: the user's own config is trusted.
+    static JarSpec parseSpec(String jar) {
+        int md5At = jar.indexOf(";md5;");
+        int shaAt = jar.indexOf(";sha256;");
+        if (md5At < 0 && shaAt < 0) return new JarSpec(jar, "", "");
+        int first = md5At < 0 ? shaAt : shaAt < 0 ? md5At : Math.min(md5At, shaAt);
+        String url = jar.substring(0, first);
+        String tail = jar.substring(first);
+        String md5 = "";
+        String sha256 = "";
+        while (!tail.isEmpty()) {
+            boolean sha = tail.startsWith(";sha256;");
+            if (!sha && !tail.startsWith(";md5;")) throw new IllegalArgumentException("Invalid JAR digest: " + jar);
+            tail = tail.substring(sha ? ";sha256;".length() : ";md5;".length());
+            int nextMd5 = tail.indexOf(";md5;");
+            int nextSha = tail.indexOf(";sha256;");
+            int next = nextMd5 < 0 ? nextSha : nextSha < 0 ? nextMd5 : Math.min(nextMd5, nextSha);
+            String value = (next < 0 ? tail : tail.substring(0, next)).trim();
+            if (sha) sha256 = value;
+            else md5 = value;
+            tail = next < 0 ? "" : tail.substring(next);
+        }
+        requireDigest(md5, 32);
+        requireDigest(sha256, 64);
+        if (!sha256.isEmpty()) return new JarSpec(url, "sha256", sha256);
+        if (!md5.isEmpty()) return new JarSpec(url, "md5", md5);
+        return new JarSpec(url, "", "");
+    }
+
+    private static void requireDigest(String value, int length) {
+        if (value.isEmpty()) return;
+        if (value.startsWith("http://") || value.startsWith("https://")) throw new IllegalArgumentException("Remote JAR digest is not trusted; put the digest itself in the config");
+        if (value.length() != length || !value.chars().allMatch(c -> Character.digit(c, 16) >= 0)) throw new IllegalArgumentException("Invalid JAR digest: " + value);
+    }
+
+    record JarSpec(String url, String algorithm, String expected) {
+
+        boolean hasDigest() {
+            return !expected.isEmpty();
+        }
+
+        boolean matches(File file) {
+            if (algorithm.equals("md5")) return Crypto.equals(file, expected);
+            if (!algorithm.equals("sha256")) return false;
+            try {
+                return expected.equalsIgnoreCase(toHex(Crypto.sha256(file)));
+            } catch (IOException e) {
+                return false;
+            }
+        }
+
+        String mismatchMessage() {
+            return "JAR " + (algorithm.equals("sha256") ? "SHA-256" : "MD5") + " mismatch: " + url;
+        }
+
+        private static String toHex(byte[] bytes) {
+            StringBuilder hex = new StringBuilder(bytes.length * 2);
+            for (byte value : bytes) hex.append(Character.forDigit((value >> 4) & 0xf, 16)).append(Character.forDigit(value & 0xf, 16));
+            return hex.toString();
+        }
     }
 
     public DexClassLoader dex(String jar) {
@@ -223,14 +302,11 @@ public class JarLoader extends SpiderLoader {
     }
 
     public Object[] proxy(Map<String, String> params) throws Exception {
+        // Only the recent JAR answers a siteKey-less proxy request. Trying
+        // every other loaded JAR crosses sites and runs their proxy code
+        // with this request's parameters.
         Method method = recent != null ? methods.get(recent) : null;
-        Object[] result = proxyInvoke(method, params);
-        if (result != null) return result;
-        return tryOthers(params);
-    }
-
-    private Object[] tryOthers(Map<String, String> p) {
-        return methods.entrySet().stream().filter(e -> !e.getKey().equals(recent)).map(e -> proxyInvoke(e.getValue(), p)).filter(Objects::nonNull).findFirst().orElse(null);
+        return proxyInvoke(method, params);
     }
 
     private Object[] proxyInvoke(Method method, Map<String, String> params) {

@@ -83,6 +83,7 @@ public final class SpiderTest implements Process, AutoCloseable {
     }
 
     private Response handleRequest(IHTTPSession request, String url, Map<String, String> files) throws Exception {
+        requireLoopback(request);
         requireOrigin(request.getHeaders());
         Method method = request.getMethod();
         if (method != Method.GET && method != Method.POST && method != Method.DELETE) return response(Status.METHOD_NOT_ALLOWED, new JSONObject().put("error", "GET, POST or DELETE required"));
@@ -153,11 +154,29 @@ public final class SpiderTest implements Process, AutoCloseable {
         if (failure instanceof Error error) throw error;
     }
 
+    // /spider-api can load and run arbitrary crawler code, so it is loopback
+    // only. The other Nano endpoints (remote control, upload, proxy) stay on
+    // the LAN for phone features; this gate covers SpiderTest alone.
+    private static void requireLoopback(IHTTPSession request) {
+        String address = request.getRemoteIpAddress();
+        boolean loopback = address != null && (address.startsWith("127.") || address.startsWith("::ffff:127.") || address.equals("::1") || address.equals("0:0:0:0:0:0:0:1"));
+        if (!loopback) throw new SecurityException("Crawler test is only available on this device");
+        // Also pin Host to a loopback name so a rebound DNS name resolving to
+        // 127.0.0.1 cannot present a same-origin Origin for its own domain.
+        String host = request.getHeaders().get("host");
+        HttpUrl target = host == null ? null : HttpUrl.parse("http://" + host);
+        if (target == null || !isLoopbackHost(target.host())) throw new SecurityException("Crawler test is only available on this device");
+    }
+
+    private static boolean isLoopbackHost(String host) {
+        return host.startsWith("127.") || host.equals("localhost") || host.equals("::1");
+    }
+
     private static void requireOrigin(Map<String, String> headers) {
         String origin = headers.get("origin");
         String site = headers.get("sec-fetch-site");
         if ("cross-site".equals(site)) throw new SecurityException("Same origin required");
-        if (origin == null) return;
+        if (origin == null) throw new SecurityException("Same origin required");
         HttpUrl source = HttpUrl.parse(origin);
         String host = headers.get("host");
         HttpUrl target = host == null ? null : HttpUrl.parse("http://" + host);

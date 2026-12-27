@@ -12,9 +12,21 @@ import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 
 abstract class SpiderLoader {
+
+    // Loads run here instead of on the caller's thread so closeLoader()'s
+    // cancel(true) interrupts the thread actually loading. A cached pool
+    // (not the fixed Task pools) so a spider whose init synchronously loads
+    // another spider always gets a thread instead of deadlocking a full pool.
+    private static final ExecutorService LOAD_EXECUTOR = Executors.newCachedThreadPool(runnable -> {
+        Thread thread = new Thread(runnable, "spider-loader");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private final Map<String, Spider> spiders = new HashMap<>();
     private final Map<String, FutureTask<Spider>> loading = new HashMap<>();
@@ -69,14 +81,20 @@ abstract class SpiderLoader {
 
     protected final Spider load(String key, Context context, String ext, Callable<Spider> factory) {
         FutureTask<Spider> task;
+        boolean submit;
         synchronized (this) {
             checkOpen();
             Spider spider = spiders.get(key);
             if (spider != null) return spider;
-            task = loading.computeIfAbsent(key, k -> new FutureTask<>(() -> createSpider(k, context, ext, factory)));
+            task = loading.get(key);
+            submit = task == null;
+            if (submit) {
+                task = new FutureTask<>(() -> createSpider(key, context, ext, factory));
+                loading.put(key, task);
+            }
         }
         try {
-            task.run();
+            if (submit) LOAD_EXECUTOR.execute(task);
             return awaitSpider(task);
         } finally {
             synchronized (this) {
