@@ -9,6 +9,7 @@ import com.fongmi.android.tv.bean.Group;
 public class LivePlaybackState {
 
     private LivePlayRequest pendingRequest;
+    private long pendingSinceMs;
     private LivePlayRequest playingRequest;
     private MediaMetadata playbackMetadata;
     private String playbackKey;
@@ -23,6 +24,7 @@ public class LivePlaybackState {
 
     void clearPlayback() {
         pendingRequest = null;
+        pendingSinceMs = 0;
         playingRequest = null;
         playbackMetadata = null;
         playbackKey = null;
@@ -62,12 +64,23 @@ public class LivePlaybackState {
 
     void setPendingRequest(LivePlayRequest pendingRequest) {
         this.pendingRequest = pendingRequest;
+        this.pendingSinceMs = pendingRequest == null ? 0 : android.os.SystemClock.elapsedRealtime();
+    }
+
+    long getPendingSinceMs() {
+        return pendingSinceMs;
+    }
+
+    void clearPending() {
+        pendingRequest = null;
+        pendingSinceMs = 0;
     }
 
     void setPlayingRequest(LivePlayRequest playingRequest, String playbackKey) {
         this.playingRequest = playingRequest;
         this.playbackKey = playbackKey;
         this.pendingRequest = null;
+        this.pendingSinceMs = 0;
     }
 
     @Nullable
