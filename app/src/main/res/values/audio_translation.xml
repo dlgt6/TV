@@ -102,7 +102,7 @@
 
     <string name="local_speech_backend_google">Google (free)</string>
     <string name="local_speech_backend_mymemory">MyMemory (free)</string>
-    <string name="local_speech_backend_llm">Large model (OpenAI-compatible)</string>
+    <string name="local_speech_backend_llm">Custom AI model (paid, OpenAI-compatible)</string>
     <string name="local_speech_backend_mtran">MTranServer (self-hosted)</string>
     <string name="local_speech_llm_url">API address, e.g. https://api.openai.com/v1</string>
     <string name="local_speech_llm_key">API key</string>

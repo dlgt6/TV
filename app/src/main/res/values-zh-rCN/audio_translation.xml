@@ -101,7 +101,7 @@
 
     <string name="local_speech_backend_google">Google 免费</string>
     <string name="local_speech_backend_mymemory">MyMemory 免费</string>
-    <string name="local_speech_backend_llm">大模型（OpenAI 兼容接口）</string>
+    <string name="local_speech_backend_llm">自定义大模型（收费，OpenAI 兼容接口）</string>
     <string name="local_speech_backend_mtran">MTranServer（自部署）</string>
     <string name="local_speech_llm_url">API 地址，如 https://api.openai.com/v1</string>
     <string name="local_speech_llm_key">API 密钥</string>
