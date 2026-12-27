@@ -176,6 +176,23 @@ public class PlayerManager implements ParseCallback {
 
     private long pendingStartPositionMs;
     private long startupTimeoutMs = Constant.TIMEOUT_PLAY;
+    // Live fast-fail tune budget (plain live only; DASH/DRM/SABR
+    // and VOD keep the established 15s preparation timeout): one
+    // zap gets at most LIVE_TUNE_BUDGET_MS of spinner in total,
+    // however many serial fallback paths it walks (native ->
+    // Exo, container re-label, decoder change, refresh/alternate
+    // line). Each path's watchdog is capped at
+    // LIVE_STARTUP_WATCHDOG_MS and at whatever budget remains,
+    // instead of every fallback re-arming a fresh 15s -- that
+    // re-arming is what turned a dead channel into ten-plus
+    // spinner rounds. The window resets once playback reaches
+    // READY or after it expires, so a later manual zap is never
+    // blocked by an old tune.
+    private static final long LIVE_STARTUP_WATCHDOG_MS = 8_000;
+    private static final long LIVE_TUNE_BUDGET_MS = 12_000;
+    private static final long LIVE_REBUFFER_WATCHDOG_MS = Constant.TIMEOUT_PLAY;
+    private long liveTuneStartMs;
+    private boolean liveTuneReady;
     private Result browseResult;
     private boolean browsePreparing;
     private boolean browseItemReady;
@@ -2198,13 +2215,36 @@ public class PlayerManager implements ParseCallback {
     }
 
     private void onPlayTimeout() {
+        Log.w("TV-Playback", "event=playTimeout fastFailLive=" + isFastFailLive() + " tuneElapsedMs=" + (liveTuneStartMs == 0 ? -1 : SystemClock.elapsedRealtime() - liveTuneStartMs));
         stop();
         callback.onError(ResUtil.getString(R.string.error_play_timeout));
     }
 
+    private boolean isFastFailLive() {
+        return spec != null && spec.isFastFailLive() && !timeshift.isActive();
+    }
+
     private void watchPreparation(long timeoutMs) {
         if (timeoutMs > 0 && spec != null && spec.getSabr() != null) timeoutMs = Math.max(timeoutMs, SabrSource.TOKEN_MINT_TIMEOUT_MS + Constant.TIMEOUT_PLAY);
+        if (timeoutMs > 0 && isFastFailLive()) {
+            long now = SystemClock.elapsedRealtime();
+            if (liveTuneStartMs == 0 || liveTuneReady || now - liveTuneStartMs >= LIVE_TUNE_BUDGET_MS) liveTuneStartMs = now;
+            long remaining = LIVE_TUNE_BUDGET_MS - (now - liveTuneStartMs);
+            timeoutMs = Math.max(500, Math.min(timeoutMs, Math.min(LIVE_STARTUP_WATCHDOG_MS, remaining)));
+        }
         startupTimeout.start(player, timeoutMs, this::onPlayTimeout);
+    }
+
+    // Mid-stream live stall: the preparation watchdog cancels on
+    // the first READY and nothing re-armed it, so a live channel
+    // that wedged in BUFFERING (dribbling segment, dead CDN edge)
+    // spun forever. Re-arm once per buffering episode after the
+    // channel has played; on expiry the normal error path runs
+    // (refresh / alternate line, itself budget-capped). Plain
+    // live only -- DASH/DRM/VOD buffering behaviour is unchanged.
+    private void watchLiveRebuffer() {
+        if (!liveTuneReady || !isFastFailLive() || !player.getPlayWhenReady()) return;
+        startupTimeout.start(player, LIVE_REBUFFER_WATCHDOG_MS, this::onPlayTimeout);
     }
 
     private void ensureEngine(PlaySpec spec) {
@@ -2328,6 +2368,16 @@ public class PlayerManager implements ParseCallback {
         }
         endSpeedPress();
         startupTimeoutMs = timeout;
+        if (newMedia && prepare) {
+            // A start that follows a played channel, or arrives
+            // after the previous tune window expired, opens a
+            // fresh budget. A start inside an unplayed window is
+            // a serial fallback (refresh / alternate line) and
+            // keeps counting against the same budget.
+            long now = SystemClock.elapsedRealtime();
+            if (liveTuneReady || liveTuneStartMs == 0 || now - liveTuneStartMs >= LIVE_TUNE_BUDGET_MS) liveTuneStartMs = now;
+            liveTuneReady = false;
+        }
         if (newMedia && refreshAttempted) spec.refresh();
         if (newMedia) mpvDrmFailedItem = null;
         MediaItem current = player.getCurrentMediaItem();
@@ -2378,6 +2428,8 @@ public class PlayerManager implements ParseCallback {
             @Override
             public void onRenderingStart() {
                 if (attempt != nativeAttempt || !nativeActive) return;
+                liveTuneReady = true;
+                liveTuneStartMs = 0;
                 startupTimeout.cancel();
                 refreshAttempted = false;
                 callback.onNativeStateChanged(Player.STATE_READY);
@@ -2878,7 +2930,11 @@ public class PlayerManager implements ParseCallback {
                 advanceSubtitleSelectionRevision();
                 rememberAudioTranslationForEpisode();
                 if (liveBitmapTranslation != null) liveBitmapTranslation.ocr.clear();
+            } else if (state == Player.STATE_BUFFERING) {
+                watchLiveRebuffer();
             } else if (state == Player.STATE_READY) {
+                liveTuneReady = true;
+                liveTuneStartMs = 0;
                 liveSubtitleTranslation.onInputChanged();
                 attemptLiveTranslationRestart();
                 attemptAutoLocalSpeech();

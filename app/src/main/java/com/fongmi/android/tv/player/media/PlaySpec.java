@@ -249,6 +249,27 @@ public class PlaySpec {
         this.format = format;
     }
 
+    /**
+     * Live playback that may fail fast (short startup watchdog,
+     * one load retry, tune budget): plain live only. DASH/MPD,
+     * DRM and SABR keep their established waits and retries
+     * untouched -- the N1 MPD path must not change. The URL test
+     * looks at the path only, so a ".mpd" inside a query value
+     * does not misclassify an HLS/TS channel.
+     */
+    public boolean isFastFailLive() {
+        if (!live || getDrm() != null || sabr != null) return false;
+        if (MimeTypes.APPLICATION_MPD.equals(getFormat())) return false;
+        if (url == null) return true;
+        String path = url;
+        int cut = path.length();
+        int query = path.indexOf('?');
+        if (query >= 0) cut = Math.min(cut, query);
+        int fragment = path.indexOf('#');
+        if (fragment >= 0) cut = Math.min(cut, fragment);
+        return !path.substring(0, cut).toLowerCase(Locale.ROOT).endsWith(".mpd");
+    }
+
     public Drm getDrm() {
         return timeshiftDrm == null ? drm : timeshiftDrm;
     }

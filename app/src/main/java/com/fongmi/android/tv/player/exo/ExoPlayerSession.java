@@ -72,6 +72,7 @@ final class ExoPlayerSession {
     private final LibassSubtitleController libassSubtitleController;
     private final LibassPlaybackSession libassPlaybackSession;
     private final SubtitleTranscriptSession subtitleTranscriptSession;
+    private final FastRetryLoadErrorHandlingPolicy loadErrorPolicy = new FastRetryLoadErrorHandlingPolicy();
     private final MediaSourceFactorySupplier mediaSourceFactorySupplier;
     private final DefaultPreloadManager preloadManager;
     private final NextMediaItemPreload nextPreload;
@@ -109,7 +110,7 @@ final class ExoPlayerSession {
         this.libassPlaybackSession = createLibassPlaybackSession();
         this.subtitleTranscriptSession = new SubtitleTranscriptSession();
         this.subtitleTranscriptSession.setLoader(new SubtitleFileContent());
-        this.mediaSourceFactorySupplier = ExoMediaSourceFactory.supplier(libassPlaybackSession, subtitleTranscriptSession, new FastRetryLoadErrorHandlingPolicy());
+        this.mediaSourceFactorySupplier = ExoMediaSourceFactory.supplier(libassPlaybackSession, subtitleTranscriptSession, loadErrorPolicy);
         DefaultPreloadManager.Builder builder = createPreloadManagerBuilder(audioProcessor, secondaryTextTrackSelectorFactory, secondaryTextOutput);
         this.preloadManager = builder.build();
         this.player = ExoUtil.buildPlayer(builder, priorityTaskManager);
@@ -127,6 +128,10 @@ final class ExoPlayerSession {
 
     ExoPlayer player() {
         return player;
+    }
+
+    void setFastFailLive(boolean fastFailLive) {
+        loadErrorPolicy.fastFailLive = fastFailLive;
     }
 
     DecoderManager decoderManager() {
@@ -297,18 +302,36 @@ final class ExoPlayerSession {
     }
 
     /**
-     * Default retry counts, but the delay between load retries is
-     * capped at 1s. The stock policy backs off several seconds per
-     * retry, so a transient segment/manifest failure at startup
-     * (live-edge segment not yet published, gateway hiccup) turns
-     * into many seconds of spinner even though the next attempt
-     * would succeed immediately. Fatal errors (C.TIME_UNSET) and
-     * the minimum retry counts are unchanged, as is DRM handling
-     * (licence loads do not go through this policy).
+     * The delay between load retries is capped at 1s. The stock
+     * policy backs off several seconds per retry, so a transient
+     * segment/manifest failure at startup (live-edge segment not
+     * yet published, gateway hiccup) turns into many seconds of
+     * spinner even though the next attempt would succeed
+     * immediately. Fatal errors (C.TIME_UNSET) are unchanged, as
+     * is DRM handling (licence loads do not go through this
+     * policy).
+     *
+     * Plain live (fastFailLive, set per media item by the engine)
+     * additionally drops the minimum loadable retry count to 1:
+     * the stock count re-runs a dead manifest/segment host three
+     * more times inside every serial fallback path, which is the
+     * retry stacking behind the ten-plus spinner rounds. One
+     * retry still covers a transient hiccup, and the tune budget
+     * / alternate line is the next chance. DASH/MPD, DRM, SABR
+     * and VOD keep the stock retry count exactly.
      */
     private static final class FastRetryLoadErrorHandlingPolicy extends DefaultLoadErrorHandlingPolicy {
 
         private static final long MAX_RETRY_DELAY_MS = 1_000;
+
+        // Written on the playback thread when a media item is set,
+        // read on loader threads when a load fails.
+        volatile boolean fastFailLive;
+
+        @Override
+        public int getMinimumLoadableRetryCount(int dataType) {
+            return fastFailLive ? 1 : super.getMinimumLoadableRetryCount(dataType);
+        }
 
         @Override
         public long getRetryDelayMsFor(@NonNull LoadErrorHandlingPolicy.LoadErrorInfo info) {

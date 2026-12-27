@@ -378,6 +378,8 @@ public class ExoPlayerEngine implements PlayerEngine, AnalyticsListener {
         runtimeCheckRetries = 0;
         lastSpec = spec;
         containerRetries = 0;
+        recoveryAttempts = 0;
+        session.setFastFailLive(spec.isFastFailLive());
         cancelPendingSubtitleSelection();
         MediaItem item = MediaItemFactory.from(spec);
         MediaSource source = navigation.prepareMediaSource(App.get(),
@@ -717,10 +719,23 @@ public class ExoPlayerEngine implements PlayerEngine, AnalyticsListener {
     // twice per media item before surfacing it as fatal; the error
     // overlay is cleared on STATE_READY if playback recovers.
     private int runtimeCheckRetries;
+    // Shared cap across the serial recovery paths below: runtime
+    // check (2) and container re-label (2) each re-prepare and
+    // re-run the load retries, so without a shared budget one
+    // dead channel could walk all four before surfacing. Three
+    // recoveries per media item still allows the legitimate
+    // container chain (unsupported -> HLS -> octet-stream) plus
+    // one runtime-check retry. BEHIND_LIVE_WINDOW seek recovery
+    // is not counted: it is the established live-window fix, not
+    // a format guess. The PlayerManager tune budget also caps
+    // the total spinner time across all of these.
+    private int recoveryAttempts;
+    private static final int MAX_RECOVERY_ATTEMPTS = 3;
 
     private ErrorAction retryRuntimeCheck() {
-        if (runtimeCheckRetries >= 2) return ErrorAction.FATAL;
+        if (runtimeCheckRetries >= 2 || recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) return ErrorAction.FATAL;
         runtimeCheckRetries++;
+        recoveryAttempts++;
         player.prepare();
         return ErrorAction.RECOVERED;
     }
@@ -739,7 +754,7 @@ public class ExoPlayerEngine implements PlayerEngine, AnalyticsListener {
     private int containerRetries;
 
     private ErrorAction retryContainer(PlaybackException e) {
-        if (lastSpec == null || containerRetries >= 2) return ErrorAction.FATAL;
+        if (lastSpec == null || containerRetries >= 2 || recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) return ErrorAction.FATAL;
         MediaItem current = player.getCurrentMediaItem();
         String mime = current != null && current.localConfiguration != null
                 ? current.localConfiguration.mimeType : null;
@@ -760,6 +775,7 @@ public class ExoPlayerEngine implements PlayerEngine, AnalyticsListener {
             retryMime = "application/octet-stream";
         }
         containerRetries++;
+        recoveryAttempts++;
         long positionMs = Math.max(0, player.getCurrentPosition());
         MediaItem item = MediaItemFactory.from(lastSpec).buildUpon()
                 .setMimeType(retryMime).build();

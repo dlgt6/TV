@@ -24,6 +24,19 @@ public class LivePlaybackController {
     private final LivePlaybackHost host;
     private final LiveDataSource dataSource;
     private final LivePlaybackState state;
+    // Auto line-switch budget: on error the controller silently
+    // tries the next line, and a channel with many dead lines
+    // used to walk every one of them at a full startup timeout
+    // each -- the ten-plus spinner rounds. Cap consecutive auto
+    // switches in one burst; after that the error stays on
+    // screen and the user can zap or switch line manually. A
+    // manual channel select resets the burst, and so does a
+    // quiet period (a channel that played fine for a while and
+    // then errors gets its auto switches back).
+    private static final int MAX_AUTO_LINE_SWITCHES = 3;
+    private static final long AUTO_SWITCH_BURST_WINDOW_MS = 60_000;
+    private int autoLineSwitches;
+    private long lastAutoLineSwitchMs;
 
     public LivePlaybackController(LivePlaybackHost host, LiveDataSource dataSource, LivePlaybackState state) {
         this.host = host;
@@ -44,6 +57,7 @@ public class LivePlaybackController {
 
     public void selectChannel(Channel channel) {
         if (channel == null) return;
+        autoLineSwitches = 0;
         LivePlayRequest activeRequest = state.getActiveRequest();
         boolean restore = activeRequest != null && activeRequest.matches(channel);
         state.setChannel(channel);
@@ -183,6 +197,7 @@ public class LivePlaybackController {
     }
 
     public void prevLine() {
+        autoLineSwitches = 0;
         switchLine(false, true);
     }
 
@@ -235,6 +250,11 @@ public class LivePlaybackController {
     private void fallbackAfterError() {
         Channel channel = state.getChannel();
         if (!LiveSetting.isChange() || channel == null || channel.isLast()) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - lastAutoLineSwitchMs >= AUTO_SWITCH_BURST_WINDOW_MS) autoLineSwitches = 0;
+        if (autoLineSwitches >= MAX_AUTO_LINE_SWITCHES) return;
+        autoLineSwitches++;
+        lastAutoLineSwitchMs = now;
         nextLine(true);
     }
 

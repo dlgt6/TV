@@ -47,6 +47,12 @@ public class OkHttp {
     private OkProxySelector selector;
     private OkHttpClient client;
     private OkHttpClient player;
+    // Final host:port the player client last landed on after
+    // redirects (the real CDN edge, not the playlist's raw host).
+    // Neighbour-channel warm-up uses it so DNS+TCP warm hits the
+    // server the next zap will actually connect to.
+    private static volatile String lastPlayerHost;
+    private static volatile int lastPlayerPort;
 
     public static OkHttp get() {
         return Loader.INSTANCE;
@@ -94,10 +100,44 @@ public class OkHttp {
         // (read timeout is per-read inactivity, not total transfer),
         // and failures then reach the retry policy sooner. API /
         // spider traffic keeps the shared 30s client.
+        //
+        // No blanket callTimeout: a progressive TS/FLV live stream
+        // is one long call and a total cap would cut a healthy
+        // picture. Only HLS manifests (.m3u8/.m3u) get a 12s call
+        // cap -- a dribbling manifest never trips the read
+        // inactivity timeout and otherwise hangs the tune. DASH
+        // manifests (.mpd) are deliberately not capped: the MPD
+        // path must not change.
+        //
+        // The dispatcher limits only govern async calls (streaming
+        // loads execute synchronously and are unaffected); widen
+        // them so async player-client work on one IPTV host does
+        // not queue behind the default 5-per-host slot.
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(64);
+        dispatcher.setMaxRequestsPerHost(10);
         return get().player = isolatedBuilder()
+                .dispatcher(dispatcher)
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
+                .addInterceptor(chain -> {
+                    String path = chain.request().url().encodedPath().toLowerCase(java.util.Locale.ROOT);
+                    Response response = path.endsWith(".m3u8") || path.endsWith(".m3u")
+                            ? chain.withCallTimeout(12, TimeUnit.SECONDS).proceed(chain.request())
+                            : chain.proceed(chain.request());
+                    lastPlayerHost = response.request().url().host();
+                    lastPlayerPort = response.request().url().port();
+                    return response;
+                })
                 .build();
+    }
+
+    public static String lastPlayerHost() {
+        return lastPlayerHost;
+    }
+
+    public static int lastPlayerPort() {
+        return lastPlayerPort;
     }
 
     public static Call.Factory player(Auth.Context auth) {
