@@ -32,11 +32,22 @@ final class ViewModelTaskRunner<T extends Enum<T>> {
     }
 
     <R> void execute(T type, long timeoutMs, Callable<R> callable, Consumer<R> onSuccess, Consumer<Throwable> onError) {
+        execute(type, timeoutMs, callable, onSuccess, onError, false);
+    }
+
+    // Large-pool variant for background work that must not occupy
+    // a slot in the shared 8-thread pool the zap URL resolve and
+    // other user actions queue on (per-channel EPG load).
+    <R> void executeLarge(T type, long timeoutMs, Callable<R> callable, Consumer<R> onSuccess, Consumer<Throwable> onError) {
+        execute(type, timeoutMs, callable, onSuccess, onError, true);
+    }
+
+    private <R> void execute(T type, long timeoutMs, Callable<R> callable, Consumer<R> onSuccess, Consumer<Throwable> onError, boolean large) {
         AtomicInteger taskId = Objects.requireNonNull(taskIds.get(type));
         int currentId = taskId.incrementAndGet();
         ListenableFuture<?> old = futures.get(type);
         if (old != null) old.cancel(true);
-        FluentFuture<R> future = FluentFuture.from(Task.submit(callable, timeoutMs));
+        FluentFuture<R> future = FluentFuture.from(large ? Task.submitLarge(callable, timeoutMs) : Task.submit(callable, timeoutMs));
         futures.put(type, future);
         future.addCallback(Task.callback(
                 result -> {

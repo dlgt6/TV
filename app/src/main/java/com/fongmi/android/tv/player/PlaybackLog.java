@@ -106,6 +106,14 @@ public final class PlaybackLog {
     }
 
     public static void recordError(JsonObject playback, PlaybackException error) {
+        // Diagnostics only (read back by the remote info endpoint):
+        // deep-copy + cause walk must not delay the error recovery
+        // (refresh / next line) running right after this call on
+        // the main thread. Serial executor keeps error order.
+        com.github.catvod.utils.Task.executeSerial(() -> recordErrorNow(playback, error));
+    }
+
+    private static void recordErrorNow(JsonObject playback, PlaybackException error) {
         JsonObject body = playback.deepCopy();
         body.addProperty("errorCode", error.errorCode);
         body.addProperty("errorCodeName", error.getErrorCodeName());

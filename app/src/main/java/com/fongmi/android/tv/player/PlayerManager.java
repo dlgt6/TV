@@ -191,8 +191,30 @@ public class PlayerManager implements ParseCallback {
     private static final long LIVE_STARTUP_WATCHDOG_MS = 8_000;
     private static final long LIVE_TUNE_BUDGET_MS = 12_000;
     private static final long LIVE_REBUFFER_WATCHDOG_MS = Constant.TIMEOUT_PLAY;
+    // Serial short probe, stage 1 of the startup watchdog: a plain
+    // live line that produced no manifest/tracks and no buffered
+    // data within this window is treated as dead and handed to the
+    // normal error path (next line / silent reconnect) instead of
+    // burning the full 8s. A line that is flowing (tracks parsed
+    // or data buffered) keeps the rest of its 8s stage. Serial
+    // only -- no parallel probe connection is opened, so
+    // single-connection accounts are not disturbed. DASH/MPD/DRM/
+    // SABR/VOD never enter here (isFastFailLive gate).
+    private static final long LIVE_FIRST_MANIFEST_MS = 5_000;
     private long liveTuneStartMs;
     private boolean liveTuneReady;
+    private long startupDeadlineMs;
+    // First-frame watchdog, separate from the rebuffer watchdog:
+    // STATE_READY cancels the preparation timeout, so a channel
+    // that reaches READY audio-only / black (decoder wedged, video
+    // track selected but nothing rendered) had no watchdog at all.
+    // Exo only -- the mpv player's first-frame event is not
+    // verifiable from here, and native has its own rendering-start
+    // timeout. Graded recovery at the 8s startup deadline: one
+    // silent refresh, then the normal error path (next line).
+    private boolean firstFrameRendered;
+    private long firstFrameAttempt;
+    @Nullable private String firstFrameRefreshUrl;
     private Result browseResult;
     private boolean browsePreparing;
     private boolean browseItemReady;
@@ -2047,6 +2069,16 @@ public class PlayerManager implements ParseCallback {
         else reset();
         clearPreload();
         stopParse();
+        // Release before fallback: stop the old stream (loaders and
+        // its connection) and park the native player before the
+        // next line/engine opens anything, so a single-connection
+        // account never holds the old slot while the new one
+        // connects. The surface stays attached (park, not release)
+        // per the native-reuse定案. Trade-off: the old picture no
+        // longer stays up while the next URL resolves.
+        firstFrameAttempt++;
+        stopNativeLive();
+        if (engine != null) engine.stop();
     }
 
     public boolean isRepeatOne() {
@@ -2216,6 +2248,9 @@ public class PlayerManager implements ParseCallback {
 
     private void onPlayTimeout() {
         Log.w("TV-Playback", "event=playTimeout fastFailLive=" + isFastFailLive() + " tuneElapsedMs=" + (liveTuneStartMs == 0 ? -1 : SystemClock.elapsedRealtime() - liveTuneStartMs));
+        if (isFastFailLive() && !nativeActive) NativeLiveRoute.learnFailure(spec, NativeLiveRoute.ENGINE_EXO);
+        // Release first (loaders/connection/native park via stop),
+        // then the error path may open the next line.
         stop();
         callback.onError(ResUtil.getString(R.string.error_play_timeout));
     }
@@ -2226,13 +2261,117 @@ public class PlayerManager implements ParseCallback {
 
     private void watchPreparation(long timeoutMs) {
         if (timeoutMs > 0 && spec != null && spec.getSabr() != null) timeoutMs = Math.max(timeoutMs, SabrSource.TOKEN_MINT_TIMEOUT_MS + Constant.TIMEOUT_PLAY);
+        startupDeadlineMs = 0;
         if (timeoutMs > 0 && isFastFailLive()) {
             long now = SystemClock.elapsedRealtime();
             if (liveTuneStartMs == 0 || liveTuneReady || now - liveTuneStartMs >= LIVE_TUNE_BUDGET_MS) liveTuneStartMs = now;
             long remaining = LIVE_TUNE_BUDGET_MS - (now - liveTuneStartMs);
             timeoutMs = Math.max(500, Math.min(timeoutMs, Math.min(LIVE_STARTUP_WATCHDOG_MS, remaining)));
+            if (!liveTuneReady) {
+                scheduleFirstFrameCheck(timeoutMs);
+                if (timeoutMs > LIVE_FIRST_MANIFEST_MS) {
+                    // Stage 1: first manifest / first data within
+                    // the short window, else fail over.
+                    startupDeadlineMs = now + timeoutMs;
+                    startupTimeout.start(player, LIVE_FIRST_MANIFEST_MS, this::onFirstManifestTimeout);
+                    return;
+                }
+            }
         }
         startupTimeout.start(player, timeoutMs, this::onPlayTimeout);
+    }
+
+    private void scheduleFirstFrameCheck(long delayMs) {
+        if (engine == null || engine.getType() != PlayerEngine.Type.EXO) return;
+        long attempt = ++firstFrameAttempt;
+        App.post(() -> onFirstFrameDeadline(attempt), delayMs);
+    }
+
+    private void onFirstFrameDeadline(long attempt) {
+        if (attempt != firstFrameAttempt || firstFrameRendered || nativeActive) return;
+        if (!isFastFailLive() || player == null || !player.getPlayWhenReady()) return;
+        // Not READY yet: the startup watchdog owns this attempt.
+        if (player.getPlaybackState() != Player.STATE_READY) return;
+        Format video = selectedVideoFormat();
+        if (video == null) {
+            // No selected video track. A stream with no video group
+            // at all (radio / audio-only) is legitimately playing
+            // and must never be restarted -- the same rule that
+            // keeps a no-audio HLS (video selected and rendering)
+            // out of recovery. But a video group that exists yet
+            // was not selected (unsupported codec rejected, e.g.
+            // AVS in HLS where the native route is ineligible) is
+            // READY-but-black forever: the startup watchdog already
+            // cancelled on READY, so hand it to the error path and
+            // let the next line be tried instead of sitting black.
+            if (!hasVideoGroup()) return;
+            Log.w("TV-Playback", "event=noFirstFrame videoTrackUnselected=true");
+            onPlayTimeout();
+            return;
+        }
+        Log.w("TV-Playback", "event=noFirstFrame readyNoPicture=true");
+        // Graded recovery: one silent refresh for a non-AVS black
+        // picture, then the error path switches line. An AVS2/AVS3
+        // track with no picture goes straight to the error path --
+        // refreshing the same Exo route cannot fix it, and the
+        // native route already had its chance or was demoted.
+        boolean avs = NativeLiveRoute.isAvs2Or3(video.label, video.sampleMimeType, video.codecs);
+        // Silent-recovery cap: one black-picture refresh per URL
+        // until it actually renders. refreshAttempted alone cannot
+        // cap this -- READY resets it, and a READY-but-black loop
+        // would refresh forever without reaching the error card.
+        if (!avs && spec != null && spec.getUrl() != null && !spec.getUrl().equals(firstFrameRefreshUrl)) {
+            firstFrameRefreshUrl = spec.getUrl();
+            refreshAttempted = true;
+            Log.w("TV-Playback", "event=playTimeoutRefresh stage=noFirstFrame");
+            if (callback.onRefresh()) return;
+        }
+        Log.w("TV-Playback", "event=playTimeoutGiveUp stage=noFirstFrame avs=" + avs);
+        onPlayTimeout();
+    }
+
+    private boolean hasVideoGroup() {
+        try {
+            for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
+                if (group.getType() == C.TRACK_TYPE_VIDEO && group.length > 0) return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    @Nullable
+    private Format selectedVideoFormat() {
+        try {
+            for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
+                if (group.getType() != C.TRACK_TYPE_VIDEO) continue;
+                for (int i = 0; i < group.length; i++) {
+                    if (group.isTrackSelected(i)) return group.getTrackFormat(i);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private void onFirstManifestTimeout() {
+        if (liveTuneReady || nativeActive) return;
+        boolean flowing = false;
+        try {
+            flowing = player != null && (player.getBufferedPosition() > 0
+                    || !player.getCurrentTracks().isEmpty());
+        } catch (Exception ignored) {
+        }
+        long remaining = startupDeadlineMs - SystemClock.elapsedRealtime();
+        startupDeadlineMs = 0;
+        if (flowing && remaining > 0) {
+            // Manifest/data arrived: stage 2 keeps the rest of the
+            // original 8s startup watchdog, no fresh window.
+            startupTimeout.start(player, remaining, this::onPlayTimeout);
+            return;
+        }
+        Log.w("TV-Playback", "event=firstManifestTimeout flowing=" + flowing);
+        onPlayTimeout();
     }
 
     // Mid-stream live stall: the preparation watchdog cancels on
@@ -2244,7 +2383,24 @@ public class PlayerManager implements ParseCallback {
     // live only -- DASH/DRM/VOD buffering behaviour is unchanged.
     private void watchLiveRebuffer() {
         if (!liveTuneReady || !isFastFailLive() || !player.getPlayWhenReady()) return;
+        startupDeadlineMs = 0;
         startupTimeout.start(player, LIVE_REBUFFER_WATCHDOG_MS, this::onPlayTimeout);
+    }
+
+    /**
+     * Verified-route learning for the Exo path: only when a
+     * non-AVS2/AVS3 video track is selected and a first frame
+     * actually rendered (called from onRenderedFirstFrame).
+     * An AVS2/AVS3 track reaching READY audio-only (video rejected
+     * by the MStar guard) must never overwrite native learning, or
+     * the next zap would stay on Exo with no picture.
+     */
+    private void learnExoRendered() {
+        if (nativeActive || !isFastFailLive()) return;
+        Format format = selectedVideoFormat();
+        if (format == null) return;
+        if (NativeLiveRoute.isAvs2Or3(format.label, format.sampleMimeType, format.codecs)) return;
+        NativeLiveRoute.learnRendered(spec, NativeLiveRoute.ENGINE_EXO);
     }
 
     private void ensureEngine(PlaySpec spec) {
@@ -2390,6 +2546,10 @@ public class PlayerManager implements ParseCallback {
             timeshift.start(spec);
         }
         if (newMedia) nativeTriedUrl = null;
+        if (newMedia) {
+            firstFrameRendered = false;
+            firstFrameAttempt++;
+        }
         prepareMediaStart(newMedia, newContent);
         if (newMedia) playbackReporter.bind(spec.getPlaybackReporter(), spec.getKey());
         if (prepare && startNativeLive()) {
@@ -2428,8 +2588,12 @@ public class PlayerManager implements ParseCallback {
             @Override
             public void onRenderingStart() {
                 if (attempt != nativeAttempt || !nativeActive) return;
+                Log.i("TV-Playback", "event=nativeRenderingStart tuneElapsedMs=" + (liveTuneStartMs == 0 ? -1 : SystemClock.elapsedRealtime() - liveTuneStartMs));
                 liveTuneReady = true;
                 liveTuneStartMs = 0;
+                startupDeadlineMs = 0;
+                firstFrameRendered = true;
+                NativeLiveRoute.learnRendered(spec, NativeLiveRoute.ENGINE_NATIVE);
                 startupTimeout.cancel();
                 refreshAttempted = false;
                 callback.onNativeStateChanged(Player.STATE_READY);
@@ -2439,6 +2603,11 @@ public class PlayerManager implements ParseCallback {
             public void onFailure(boolean serverDied) {
                 if (attempt != nativeAttempt || !nativeActive) return;
                 nativeActive = false;
+                // NativeLivePlayer already released its instance and
+                // connection before this callback; only then does
+                // the Exo fallback open its own (single-connection
+                // accounts never see both at once).
+                NativeLiveRoute.learnFailure(spec, NativeLiveRoute.ENGINE_NATIVE);
                 Log.w("NativeLive", "falling back to Exo, no error card");
                 loadMediaItem(C.TIME_UNSET, true, true, true);
                 watchPreparation(startupTimeoutMs);
@@ -2459,7 +2628,7 @@ public class PlayerManager implements ParseCallback {
                 Format format = group.getTrackFormat(i);
                 if (NativeLiveRoute.isAvs2Or3(format.label, format.sampleMimeType, format.codecs)) {
                     NativeLiveRoute.learnAvs(spec);
-                    Log.i("NativeLive", "AVS2/AVS3 identified, switching to system player");
+                    Log.i("TV-Playback", "event=avsIdentifiedSwitchNative tuneElapsedMs=" + (liveTuneStartMs == 0 ? -1 : SystemClock.elapsedRealtime() - liveTuneStartMs));
                     return startNativeLive();
                 }
             }
@@ -2935,6 +3104,7 @@ public class PlayerManager implements ParseCallback {
             } else if (state == Player.STATE_READY) {
                 liveTuneReady = true;
                 liveTuneStartMs = 0;
+                startupDeadlineMs = 0;
                 liveSubtitleTranslation.onInputChanged();
                 attemptLiveTranslationRestart();
                 attemptAutoLocalSpeech();
@@ -2942,6 +3112,16 @@ public class PlayerManager implements ParseCallback {
                 MediaItem item = player.getCurrentMediaItem();
                 if (item != null && spec != null && Objects.equals(item.mediaId, spec.getKey())) retainSubtitlePublications();
             }
+        }
+
+        @Override
+        public void onRenderedFirstFrame() {
+            firstFrameRendered = true;
+            firstFrameRefreshUrl = null;
+            // Learn only on an actual picture, not on READY: a
+            // READY-but-black attempt must count as failure, not
+            // clear the failure table as a success.
+            learnExoRendered();
         }
 
         @Override

@@ -113,7 +113,11 @@ public class LiveViewModel extends ViewModel implements LiveDataSource {
 
     private void loadEpg(EpgLoader loader) {
         Runnable publish = () -> publishEpg(loader);
-        execute(TaskType.EPG, () -> {
+        // Large pool, not the shared one: EPG loads on every zap
+        // and must not queue the zap's own URL resolve behind a
+        // slow guide fetch/parse. EpgLoader itself also drops to
+        // background thread priority while it runs.
+        tasks.executeLarge(TaskType.EPG, TaskType.EPG.timeout, () -> {
             loader.load(() -> App.post(publish, 0));
             return loader;
         }, result -> App.post(() -> finishEpg(result)), error -> onEpgError(loader, error));

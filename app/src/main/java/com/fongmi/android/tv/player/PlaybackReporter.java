@@ -130,6 +130,11 @@ public final class PlaybackReporter {
     private void send(String event, String state) {
         this.state = state;
         session.send(event, state, position, duration, canSeek);
+        // One heartbeat chain only: every state-change send used
+        // to post another 10s timer without removing the previous
+        // one, so buffering toggles multiplied main-thread timers
+        // (each re-reading player position) for the whole session.
+        App.removeCallbacks(heartbeat);
         App.post(heartbeat, INTERVAL);
     }
 

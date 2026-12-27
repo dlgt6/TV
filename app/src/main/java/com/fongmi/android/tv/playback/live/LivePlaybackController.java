@@ -6,6 +6,7 @@ import androidx.annotation.Nullable;
 import androidx.media3.common.C;
 import androidx.media3.common.MediaMetadata;
 
+import com.fongmi.android.tv.App;
 import com.fongmi.android.tv.R;
 import com.fongmi.android.tv.api.config.LiveConfig;
 import com.fongmi.android.tv.bean.Channel;
@@ -16,6 +17,7 @@ import com.fongmi.android.tv.bean.Result;
 import com.fongmi.android.tv.playback.PlaybackResult;
 import com.fongmi.android.tv.player.extractor.Source;
 import com.fongmi.android.tv.player.media.MediaItemFactory;
+import com.fongmi.android.tv.player.nativeplayer.NativeLiveRoute;
 import com.fongmi.android.tv.setting.LiveSetting;
 import com.fongmi.android.tv.utils.ResUtil;
 
@@ -35,6 +37,52 @@ public class LivePlaybackController {
     // then errors gets its auto switches back).
     private static final int MAX_AUTO_LINE_SWITCHES = 3;
     private static final long AUTO_SWITCH_BURST_WINDOW_MS = 60_000;
+    // A pending URL resolve is bounded by the task timeout (10s);
+    // past this the pending request is stale (its result was lost
+    // or dropped) and must not block error handling / refresh
+    // forever -- clear it and proceed instead of卡死 on spinner.
+    private static final long PENDING_STALE_MS = 11_000;
+
+    private boolean clearStalePending() {
+        if (state.getPendingRequest() == null) return false;
+        if (android.os.SystemClock.elapsedRealtime() - state.getPendingSinceMs() <= PENDING_STALE_MS) return false;
+        dataSource.cancelUrl();
+        state.clearPending();
+        return true;
+    }
+
+    // A fresh pending resolve legitimately deduplicates error
+    // handling (its result will start playback or fail into the
+    // fallback), so refreshAfterError/playbackError return early
+    // instead of issuing a duplicate resolve that would cancel and
+    // restart the in-flight one. But if that result is ever lost
+    // (task cancelled without a callback, result dropped), the
+    // early return used to swallow the error with nothing left to
+    // re-drive it -- spinner until the user zapped. Arm a one-shot
+    // recheck at the stale deadline: if the same request is still
+    // pending then, clear it and run the deferred action.
+    private LivePlayRequest pendingRecheckRequest;
+    private String pendingRecheckError;
+
+    private void armPendingRecheck(@Nullable String errorMsg) {
+        LivePlayRequest pending = state.getPendingRequest();
+        if (pending == null) return;
+        if (errorMsg != null) pendingRecheckError = errorMsg;
+        if (pendingRecheckRequest == pending) return;
+        pendingRecheckRequest = pending;
+        long delay = PENDING_STALE_MS + 100 - (android.os.SystemClock.elapsedRealtime() - state.getPendingSinceMs());
+        App.post(() -> {
+            if (pendingRecheckRequest != pending) return;
+            pendingRecheckRequest = null;
+            if (state.getPendingRequest() != pending) return;
+            if (!clearStalePending()) return;
+            android.util.Log.w("TV-Playback", "event=pendingStaleRecheck");
+            String msg = pendingRecheckError;
+            pendingRecheckError = null;
+            if (msg != null) playbackError(msg);
+            else refresh(true);
+        }, Math.max(100, delay));
+    }
     private int autoLineSwitches;
     private long lastAutoLineSwitchMs;
 
@@ -61,9 +109,27 @@ public class LivePlaybackController {
         LivePlayRequest activeRequest = state.getActiveRequest();
         boolean restore = activeRequest != null && activeRequest.matches(channel);
         state.setChannel(channel);
+        skipDemotedLines(channel);
         host.renderChannelSelection(channel);
         if (restore) restorePlaybackIfNeeded();
         else requestLive(false);
+    }
+
+    /**
+     * Failure learning, line level: a line that timed out on Exo
+     * repeatedly (NativeLiveRoute demotion) is skipped on channel
+     * select in favour of the next candidate. Manual line switches
+     * do not skip -- the user explicitly picked that line. If every
+     * line is demoted the original line is kept (candidates are
+     * still tried; demotion only reorders priority).
+     */
+    private void skipDemotedLines(Channel channel) {
+        int size = channel.getUrls().size();
+        if (size <= 1 || channel.getDrm() != null) return;
+        for (int i = 0; i < size - 1; i++) {
+            if (!NativeLiveRoute.isDemoted(channel.getCurrent(), NativeLiveRoute.ENGINE_EXO)) return;
+            channel.switchLine(true);
+        }
     }
 
     public boolean selectEpg(EpgData data) {
@@ -126,12 +192,18 @@ public class LivePlaybackController {
     }
 
     public void playbackError(String msg) {
-        if (state.getPendingRequest() != null) return;
+        clearStalePending();
+        if (state.getPendingRequest() != null) {
+            armPendingRecheck(msg);
+            return;
+        }
+        pendingRecheckError = null;
         host.resetPlaybackForError(msg);
         fallbackAfterError();
     }
 
     public void playbackEnded() {
+        clearStalePending();
         if (state.getPendingRequest() != null) return;
         if (host.isPlayerLive()) playNextProgram();
         else nextChannel();
@@ -152,7 +224,15 @@ public class LivePlaybackController {
     }
 
     public boolean refreshAfterError() {
-        return state.getPendingRequest() != null || refresh(true);
+        clearStalePending();
+        if (state.getPendingRequest() != null) {
+            // Not a blind "true": the in-flight resolve owns this
+            // recovery, and the recheck guarantees it is re-driven
+            // if its result never arrives.
+            armPendingRecheck(null);
+            return true;
+        }
+        return refresh(true);
     }
 
     private boolean refresh(boolean retry) {
@@ -181,6 +261,7 @@ public class LivePlaybackController {
     }
 
     private boolean restorePlaybackIfNeeded() {
+        clearStalePending();
         if (state.getPendingRequest() != null) return false;
         LivePlayRequest request = state.getPlayingRequest();
         if (request == null || !request.matches(state.getChannel()) || host.hasPlaybackSession()) return false;
@@ -202,6 +283,11 @@ public class LivePlaybackController {
     }
 
     public void nextLine(boolean show) {
+        // Manual line switch (remote / line button), same as
+        // prevLine: the user took over, so the auto-switch burst
+        // budget starts fresh. Auto fallback calls switchLine
+        // directly and keeps counting against the burst.
+        autoLineSwitches = 0;
         switchLine(true, show);
     }
 
@@ -249,13 +335,38 @@ public class LivePlaybackController {
 
     private void fallbackAfterError() {
         Channel channel = state.getChannel();
-        if (!LiveSetting.isChange() || channel == null || channel.isLast()) return;
+        if (!LiveSetting.isChange() || channel == null || channel.getUrls().isEmpty()) return;
+        // MPD/DRM keep the exact old fallback (no wrap, no silent
+        // reconnect): the N1 MPD path must not change.
+        String current = channel.getCurrent();
+        int query = current.indexOf('?');
+        String path = (query >= 0 ? current.substring(0, query) : current).toLowerCase(java.util.Locale.ROOT);
+        if ((channel.getDrm() != null || path.endsWith(".mpd")) && channel.isLast()) return;
         long now = android.os.SystemClock.elapsedRealtime();
         if (now - lastAutoLineSwitchMs >= AUTO_SWITCH_BURST_WINDOW_MS) autoLineSwitches = 0;
         if (autoLineSwitches >= MAX_AUTO_LINE_SWITCHES) return;
+        if (channel.isOnly()) {
+            // Single line: no candidate to switch to, so one silent
+            // reconnect (re-resolve + restart) before the error card
+            // stays. Startup timeouts reach here without the refresh
+            // attempt that REFRESH-class errors already get. Once
+            // per burst window only -- a dead single line must not
+            // loop; the quiet-period reset above re-arms it for a
+            // channel that played fine and later dropped.
+            if (autoLineSwitches >= 1) return;
+            autoLineSwitches++;
+            lastAutoLineSwitchMs = now;
+            refresh();
+            return;
+        }
         autoLineSwitches++;
         lastAutoLineSwitchMs = now;
-        nextLine(true);
+        // No isLast stop: starting from the last line (manual pick
+        // or remembered line) used to show the error card with the
+        // earlier lines untried. switchLine wraps, and the burst
+        // cap above is what bounds the walk -- candidates are
+        // tried first, error card only after the burst is spent.
+        switchLine(true, true);
     }
 
     private void playNextProgram() {
@@ -281,7 +392,13 @@ public class LivePlaybackController {
         host.preparePlaybackForRefresh(retry);
         if (request.isCatchup()) host.hideProgramGuide();
         if (showProgress) host.showProgress();
-        dataSource.getUrl(request);
+        try {
+            dataSource.getUrl(request);
+        } catch (Exception e) {
+            // Never leave a pending request with no task behind it.
+            state.clearPending();
+            return false;
+        }
         return true;
     }
 

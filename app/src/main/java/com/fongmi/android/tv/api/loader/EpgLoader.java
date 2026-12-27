@@ -60,11 +60,21 @@ public final class EpgLoader {
 
     public void load(Runnable onUpdate) {
         if (!canLoad() || !source.startsWith("http")) return;
+        // EPG fetch/parse runs alongside channel startup (the info
+        // bar requests it on every zap) and a full XMLTV parse is
+        // heavy CPU on a low-end box. Run the whole load at
+        // background priority so demux/decode/startup threads win
+        // the CPU; the guide still loads and publishes exactly as
+        // before, just without competing with first picture.
+        int priority = android.os.Process.getThreadPriority(android.os.Process.myTid());
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
         try {
             if (source.contains(EPG_DATE)) loadDated(onUpdate);
             else loadShared(onUpdate);
         } catch (IllegalArgumentException e) {
             Log.w(TAG, "Invalid EPG URL", e);
+        } finally {
+            android.os.Process.setThreadPriority(priority);
         }
     }
 
