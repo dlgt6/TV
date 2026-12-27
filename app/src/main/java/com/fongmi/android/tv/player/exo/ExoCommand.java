@@ -1,6 +1,11 @@
 package com.fongmi.android.tv.player.exo;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
+import android.graphics.RectF;
 import android.view.View;
+import android.view.animation.DecelerateInterpolator;
 
 import androidx.media3.common.C;
 import androidx.media3.common.MediaChapter;
@@ -14,6 +19,7 @@ import androidx.media3.ui.PlayerView;
 import com.fongmi.android.tv.player.PlayerManager;
 import com.fongmi.android.tv.setting.SpeedSetting;
 
+import java.lang.ref.WeakReference;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -29,12 +35,94 @@ public final class ExoCommand {
     // PlayerView is recreated and does not affect subtitles/overlay.
     private static final Map<PlayerView, VideoTransform> VIDEO_TRANSFORMS = new WeakHashMap<>();
     private static final Map<PlayerView, Float> VIDEO_ASPECT_RATIOS = new WeakHashMap<>();
+    private static final Map<PlayerView, ValueAnimator> TRANSFORM_ANIMATIONS = new WeakHashMap<>();
 
     public enum Result {
         APPLIED, UNAVAILABLE, UNSUPPORTED
     }
 
     private ExoCommand() {
+    }
+
+    // Degraded equivalents of the private PlayerView video-transform APIs,
+    // shared with TouchInput (mobile pinch-to-zoom) so gestures and commands
+    // operate on the same per-PlayerView transform state.
+    public static VideoTransform getVideoTransform(PlayerView playerView) {
+        return VIDEO_TRANSFORMS.getOrDefault(playerView, VideoTransform.DEFAULT);
+    }
+
+    public static void setVideoTransform(PlayerView playerView, VideoTransform transform) {
+        if (playerView == null || transform == null) return;
+        VIDEO_TRANSFORMS.put(playerView, transform);
+        applyVideoTransform(playerView, playerView.getPlayer());
+    }
+
+    public static void finishVideoTransformAnimation(PlayerView playerView) {
+        ValueAnimator animator = TRANSFORM_ANIMATIONS.remove(playerView);
+        if (animator != null) animator.cancel();
+    }
+
+    public static void animateVideoTransform(PlayerView playerView, VideoTransform target, int durationMs) {
+        if (playerView == null || target == null) return;
+        finishVideoTransformAnimation(playerView);
+        VideoTransform start = getVideoTransform(playerView);
+        if (start.equals(target) || durationMs <= 0) {
+            setVideoTransform(playerView, target);
+            return;
+        }
+        WeakReference<PlayerView> viewRef = new WeakReference<>(playerView);
+        ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
+        animator.setDuration(durationMs);
+        animator.setInterpolator(new DecelerateInterpolator());
+        animator.addUpdateListener(animation -> {
+            PlayerView view = viewRef.get();
+            if (view == null) {
+                animation.cancel();
+                return;
+            }
+            float progress = (Float) animation.getAnimatedValue();
+            setVideoTransform(view, new VideoTransform(
+                    lerp(start.scaleX, target.scaleX, progress),
+                    lerp(start.scaleY, target.scaleY, progress),
+                    lerp(start.panX, target.panX, progress),
+                    lerp(start.panY, target.panY, progress)));
+        });
+        animator.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                PlayerView view = viewRef.get();
+                if (view == null) return;
+                TRANSFORM_ANIMATIONS.remove(view);
+                setVideoTransform(view, target);
+            }
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                PlayerView view = viewRef.get();
+                if (view != null) TRANSFORM_ANIMATIONS.remove(view);
+            }
+        });
+        TRANSFORM_ANIMATIONS.put(playerView, animator);
+        animator.start();
+    }
+
+    public static RectF getVideoBounds(PlayerView playerView) {
+        if (playerView == null) return new RectF();
+        View surface = playerView.getVideoSurfaceView();
+        if (surface == null || surface.getWidth() <= 0 || surface.getHeight() <= 0) return new RectF();
+        // Layout bounds relative to PlayerView, ignoring the transform that
+        // applyVideoTransform already applies to the surface view.
+        RectF bounds = new RectF(surface.getLeft(), surface.getTop(), surface.getRight(), surface.getBottom());
+        View parent = surface.getParent() instanceof View view ? view : null;
+        while (parent != null && parent != playerView) {
+            bounds.offset(parent.getLeft(), parent.getTop());
+            parent = parent.getParent() instanceof View view ? view : null;
+        }
+        return parent == playerView ? bounds : new RectF();
+    }
+
+    private static float lerp(float start, float end, float progress) {
+        return start + (end - start) * progress;
     }
 
     public static boolean isSupported(String commandText) {
