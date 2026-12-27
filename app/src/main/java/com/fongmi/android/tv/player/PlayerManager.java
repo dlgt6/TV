@@ -171,6 +171,7 @@ public class PlayerManager implements ParseCallback {
     @Nullable private PlayerView boundPlayerView;
     private boolean nativeActive;
     private long nativeAttempt;
+    @Nullable private String nativeTriedUrl;
     private long danmakuTimeOffsetMs;
 
     private long pendingStartPositionMs;
@@ -2338,6 +2339,7 @@ public class PlayerManager implements ParseCallback {
             audioEpisodeTranslation = episode;
             timeshift.start(spec);
         }
+        if (newMedia) nativeTriedUrl = null;
         prepareMediaStart(newMedia, newContent);
         if (newMedia) playbackReporter.bind(spec.getPlaybackReporter(), spec.getKey());
         if (prepare && startNativeLive()) {
@@ -2362,6 +2364,11 @@ public class PlayerManager implements ParseCallback {
     private boolean startNativeLive() {
         if (!PlayerSetting.isNativeLive()) return false;
         if (!NativeLiveRoute.eligible(spec) || boundPlayerView == null) return false;
+        // Codec first: unknown channels play on Exo immediately and
+        // only switch here once AVS2/AVS3 is identified (learned
+        // channels and rtp/udp/rtsp go native directly).
+        if (!NativeLiveRoute.isLearnedAvs(spec) && !NativeLiveRoute.nativeFirstWithoutProbe(spec)) return false;
+        nativeTriedUrl = spec.getUrl();
         if (!nativeLive.attach(boundPlayerView)) return false;
         nativeActive = true;
         long attempt = ++nativeAttempt;
@@ -2386,6 +2393,26 @@ public class PlayerManager implements ParseCallback {
             }
         });
         return true;
+    }
+
+    /** Demuxer identified AVS2/AVS3: learn the channel and switch
+     * to the system player at once. Non-AVS stays on Exo. */
+    private boolean maybeSwitchToNativeForAvs(Tracks tracks) {
+        if (nativeActive || spec == null || !PlayerSetting.isNativeLive()) return false;
+        if (!NativeLiveRoute.eligible(spec)) return false;
+        if (spec.getUrl() != null && spec.getUrl().equals(nativeTriedUrl)) return false;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_VIDEO) continue;
+            for (int i = 0; i < group.length; i++) {
+                Format format = group.getTrackFormat(i);
+                if (NativeLiveRoute.isAvs2Or3(format.label, format.sampleMimeType, format.codecs)) {
+                    NativeLiveRoute.learnAvs(spec);
+                    Log.i("NativeLive", "AVS2/AVS3 identified, switching to system player");
+                    return startNativeLive();
+                }
+            }
+        }
+        return false;
     }
 
     private void stopNativeLive() {
@@ -2864,6 +2891,7 @@ public class PlayerManager implements ParseCallback {
         @Override
         public void onTracksChanged(@NonNull Tracks tracks) {
             if (tracks.isEmpty()) return;
+            if (maybeSwitchToNativeForAvs(tracks)) return;
             boolean initialize = !initTrack;
             if (initialize) {
                 initTrack = true;

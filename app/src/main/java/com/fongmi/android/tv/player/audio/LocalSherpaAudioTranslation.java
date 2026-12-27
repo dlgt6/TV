@@ -538,7 +538,9 @@ final class LocalSherpaAudioTranslation implements RealtimeAudioSession {
             if (AudioTranslationSetting.BACKEND_OFF.equals(config.backend()) || "original".equals(config.mode())) {
                 if (changed) {
                     lastCaptionAtMs = nowMs;
-                    captions.update(text, C.TIME_UNSET, nowMs, AudioTranslationProtocol.Type.UPDATE);
+                    // Translation-only never shows the recognized original,
+                    // even with the backend off/unavailable: blank instead.
+                    captions.update("translated".equals(config.mode()) ? "" : text, C.TIME_UNSET, nowMs, AudioTranslationProtocol.Type.UPDATE);
                 }
             } else {
                 // Translated/bilingual modes must not flash the raw
@@ -563,17 +565,40 @@ final class LocalSherpaAudioTranslation implements RealtimeAudioSession {
                 targetLanguage);
     }
 
+    /**
+     * Three display modes, exactly: original only shows the original;
+     * translation only shows a real translation (blank while pending,
+     * failed or backend off -- never the original); bilingual shows
+     * the original on top and the translation below it.
+     */
     private static String displayText(@Nullable String translated, String source, String mode) {
-        if (translated == null || "original".equals(mode)) return source;
-        if ("translated".equals(mode) || translated.equals(source)) return translated;
-        return translated + "\n" + source;
+        if ("original".equals(mode)) return source;
+        String clean = translated == null ? "" : stripEchoedOriginal(translated, source);
+        if ("translated".equals(mode)) return clean;
+        return clean.isEmpty() ? source : source + "\n" + clean;
     }
 
     /** Partial drafts show only the tail so a long segment cannot flood the overlay; finals are uncapped. */
     private static String partialDisplayText(@Nullable String translated, String source, String mode) {
-        if (translated == null || "original".equals(mode) || translated.equals(source)) return tail(source, 120);
-        if ("translated".equals(mode)) return tail(translated, 120);
-        return tail(translated, 90) + "\n" + tail(source, 90);
+        if ("original".equals(mode)) return tail(source, 120);
+        String clean = translated == null ? "" : stripEchoedOriginal(translated, source);
+        if ("translated".equals(mode)) return clean.isEmpty() ? "" : tail(clean, 120);
+        return clean.isEmpty() ? tail(source, 120) : tail(source, 90) + "\n" + tail(clean, 90);
+    }
+
+    /** Drop the original echoed back inside a translation (whole or per line). */
+    private static String stripEchoedOriginal(String translated, String source) {
+        String clean = translated.strip();
+        String original = source.strip();
+        if (clean.equals(original)) return "";
+        StringBuilder kept = new StringBuilder();
+        for (String line : clean.split("\n")) {
+            String trimmed = line.strip();
+            if (trimmed.isEmpty() || trimmed.equals(original)) continue;
+            if (kept.length() > 0) kept.append("\n");
+            kept.append(trimmed);
+        }
+        return kept.toString();
     }
 
     private static String tail(String text, int maxCodePoints) {
@@ -746,8 +771,10 @@ final class LocalSherpaAudioTranslation implements RealtimeAudioSession {
             // with no explanation.
             notifyBackendFailure();
         }
-        // Never lose the segment: show the recognized text as-is.
-        return convertForTarget(source, targetLanguage);
+        // No real translation: return null so translation-only mode
+        // stays blank instead of flashing the original; original and
+        // bilingual modes still show the recognized text.
+        return null;
     }
 
     private void notifyBackendFailure() {
