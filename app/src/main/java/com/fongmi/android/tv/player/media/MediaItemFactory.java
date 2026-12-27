@@ -59,7 +59,13 @@ public final class MediaItemFactory {
     }
 
     public static String getDefaultUserAgent() {
-        return Util.getUserAgent(App.get(), BuildConfig.APPLICATION_ID);
+        // Util.getUserAgent appends " ExoPlayerLib/<version>"; some
+        // live gateways (the Phoenix FLV source among them) reject or
+        // 404 requests carrying that marker while serving the same
+        // URL to a plain app UA. Strip the marker, keep the rest.
+        String userAgent = Util.getUserAgent(App.get(), BuildConfig.APPLICATION_ID);
+        int marker = userAgent.indexOf(" ExoPlayerLib/");
+        return marker < 0 ? userAgent : userAgent.substring(0, marker);
     }
 
     public static MediaItem from(PlaySpec spec) {

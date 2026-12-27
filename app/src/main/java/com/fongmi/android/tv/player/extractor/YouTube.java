@@ -99,7 +99,13 @@ public class YouTube implements Source.Extractor {
         if (url.startsWith("data:")) return MimeTypes.APPLICATION_MPD;
         if (info.live() == null) return null;
         String lower = url.toLowerCase(Locale.ROOT);
-        return lower.contains(".m3u8") || lower.contains("manifest/hls") ? MimeTypes.APPLICATION_M3U8 : MimeTypes.APPLICATION_MPD;
+        // Labelling a live HLS manifest as DASH sends the playlist
+        // text to the MPD XML parser (Manifest Malformed); cover the
+        // googlevideo hls_variant/hls_playlist path spellings as well
+        // as the /api/manifest/hls one.
+        return lower.contains(".m3u8") || lower.contains("manifest/hls")
+                || lower.contains("/hls_variant/") || lower.contains("/hls_playlist/")
+                ? MimeTypes.APPLICATION_M3U8 : MimeTypes.APPLICATION_MPD;
     }
 
     private Playback resolve(Media info, boolean offerQualities) throws Exception {

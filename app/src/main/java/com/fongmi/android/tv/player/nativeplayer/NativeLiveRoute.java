@@ -35,13 +35,39 @@ public final class NativeLiveRoute {
         String url = spec.getUrl();
         if (TextUtils.isEmpty(url)) return false;
         String format = spec.getFormat() == null ? "" : spec.getFormat().toLowerCase(Locale.ROOT);
-        if (format.contains("dash") || format.contains("hls") || format.contains("mpd") || format.contains("m3u8")) return false;
+        // PlaySpec normalises HLS to application/x-mpegURL, which
+        // contains none of dash/hls/mpd/m3u8: without the mpegurl
+        // check an extension-less HLS channel stayed eligible and,
+        // once an AVS2 track was identified in its segments, was
+        // switched to (and learned for) the system player instead of
+        // staying on the Exo HLS path.
+        if (format.contains("dash") || format.contains("hls") || format.contains("mpd")
+                || format.contains("m3u8") || format.contains("mpegurl")
+                || format.contains("flv")) return false;
         Uri uri = Uri.parse(url);
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         if (scheme.equals("rtp") || scheme.equals("udp") || scheme.equals("rtsp")) return true;
         if (!scheme.equals("http") && !scheme.equals("https")) return false;
         String path = uri.getPath() == null ? "" : uri.getPath().toLowerCase(Locale.ROOT);
-        if (path.endsWith(".mpd") || path.endsWith(".m3u8") || path.endsWith(".flv")) return false;
+        if (path.endsWith(".mpd") || path.endsWith(".m3u8") || path.endsWith(".m3u")
+                || path.endsWith(".flv")) return false;
+        if (uri.isHierarchical()) {
+            // Extension-less gateways that declare their type in the
+            // query (format=hls / manifest_type=dash / format=flv)
+            // are not raw TS either.
+            for (String parameter : new String[]{"manifest_type", "format"}) {
+                String marker = uri.getQueryParameter(parameter);
+                if (marker == null) continue;
+                switch (marker.trim().toLowerCase(Locale.ROOT)) {
+                    case "hls", "m3u8", "dash", "mpd", "flv" -> {
+                        return false;
+                    }
+                    default -> {
+                        // not a format marker; keep looking
+                    }
+                }
+            }
+        }
         // .ts and extensionless IPTV endpoints (AVS2 channels).
         return path.endsWith(".ts") || !path.substring(path.lastIndexOf('/') + 1).contains(".");
     }

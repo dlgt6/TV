@@ -750,7 +750,14 @@ public class ExoPlayerEngine implements PlayerEngine, AnalyticsListener {
             retryMime = MimeTypes.APPLICATION_M3U8;
         } else {
             if (!labelledHls) return ErrorAction.FATAL;
-            retryMime = null;
+            // Not null: the content-type resolver treats an unlabelled
+            // loopback/proxy URL as HLS by default, so a null mime
+            // re-added the very label this retry removes and the
+            // progressive stream looped Container Malformed until the
+            // retry cap. application/octet-stream is the resolver's
+            // "do not resolve" sentinel; the delegate then infers
+            // from the URI (extension-less -> progressive extractor).
+            retryMime = "application/octet-stream";
         }
         containerRetries++;
         long positionMs = Math.max(0, player.getCurrentPosition());

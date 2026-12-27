@@ -190,13 +190,34 @@ public final class ContentTypeResolvingMediaSource extends WrappingMediaSource {
                             "hls", "m3u8" -> {
                         return MimeTypes.APPLICATION_M3U8;
                     }
-                    case "application/dash+xml", "dash", "mpd" -> {
+                    case "application/dash+xml", "video/vnd.mpeg.dash.mpd",
+                            "dash", "mpd" -> {
                         return MimeTypes.APPLICATION_MPD;
                     }
                     case "application/vnd.ms-sstr+xml" -> {
                         return MimeTypes.APPLICATION_SS;
                     }
                     default -> {
+                        // An explicit progressive type from the spider /
+                        // live config wins over every URI/query signal
+                        // and must never be probed: a format=flv channel
+                        // whose signed query merely mentions ".mpd" was
+                        // relabelled DASH and died in the MPD XML parser
+                        // (Manifest Malformed), and probing a live FLV/TS
+                        // endpoint spends its single connection/token so
+                        // the real playback then 404s. If the label turns
+                        // out wrong, the engine's container retry still
+                        // recovers (Container Unsupported -> retry HLS).
+                        // application/octet-stream is the engine retry's
+                        // "do not resolve" sentinel for the same reason:
+                        // without it the loopback default below re-adds
+                        // the HLS label the retry just removed.
+                        String progressive = progressiveMimeType(type);
+                        if (progressive != null) return progressive;
+                        if (type.startsWith("video/") || type.startsWith("audio/")
+                                || type.equals("application/octet-stream")) {
+                            return type;
+                        }
                         // fall through to URI signals
                     }
                 }
@@ -231,6 +252,16 @@ public final class ContentTypeResolvingMediaSource extends WrappingMediaSource {
                     return MimeTypes.APPLICATION_M3U8;
                 }
                 if (lowerPath.endsWith(".mpd")) return MimeTypes.APPLICATION_MPD;
+                // A known progressive extension is identification
+                // enough: label it and never probe. Live FLV/TS
+                // gateways commonly allow one connection (or a
+                // single-use token); the probe's ranged GET -- and its
+                // unbounded retry -- spent it, so playback itself then
+                // got 404/403 even though the channel was fine. A
+                // playlist mis-served at such a path still recovers
+                // through the engine's Container Unsupported retry.
+                String progressive = progressiveMimeTypeForPath(lowerPath);
+                if (progressive != null) return progressive;
                 // Extension buried mid-path, e.g. /live/index.m3u8/token
                 // or a YouTube HLS manifest .../hls_variant/.../index.m3u8
                 // already covered above; DASH manifests commonly look
@@ -251,7 +282,8 @@ public final class ContentTypeResolvingMediaSource extends WrappingMediaSource {
             for (String parameter : new String[]{"manifest_type", "format"}) {
                 String marker = uri.getQueryParameter(parameter);
                 if (marker == null) continue;
-                switch (marker.trim().toLowerCase(Locale.ROOT)) {
+                String value = marker.trim().toLowerCase(Locale.ROOT);
+                switch (value) {
                     case "hls", "m3u8" -> {
                         return MimeTypes.APPLICATION_M3U8;
                     }
@@ -259,6 +291,14 @@ public final class ContentTypeResolvingMediaSource extends WrappingMediaSource {
                         return MimeTypes.APPLICATION_MPD;
                     }
                     default -> {
+                        // An explicit progressive marker (format=flv
+                        // and friends) is identification too: honour
+                        // it instead of falling through to the query
+                        // substring scan below, which relabelled such
+                        // channels HLS/DASH whenever the signed query
+                        // mentioned a playlist name.
+                        String progressive = progressiveMimeType(value);
+                        if (progressive != null) return progressive;
                         // not a format marker; keep looking
                     }
                 }
@@ -269,10 +309,12 @@ public final class ContentTypeResolvingMediaSource extends WrappingMediaSource {
             if (query != null && !hasKnownMediaExtension(path)) {
                 // A signed progressive URL whose query merely mentions
                 // a playlist name (redirect/token parameters) must not
-                // be relabelled HLS/DASH over its own extension.
+                // be relabelled HLS/DASH over its own extension, and
+                // the extension must end a parameter value: ".mpd"
+                // inside a longer token/filename is not a manifest.
                 String lowerQuery = query.toLowerCase(Locale.ROOT);
-                if (lowerQuery.contains(".m3u8")) return MimeTypes.APPLICATION_M3U8;
-                if (lowerQuery.contains(".mpd")) return MimeTypes.APPLICATION_MPD;
+                if (hasQueryExtension(lowerQuery, ".m3u8")) return MimeTypes.APPLICATION_M3U8;
+                if (hasQueryExtension(lowerQuery, ".mpd")) return MimeTypes.APPLICATION_MPD;
             }
             // ?type=m3u8 is the local spider-proxy convention; only
             // honour it for loopback/proxy URLs so an unrelated site's
@@ -307,6 +349,48 @@ public final class ContentTypeResolvingMediaSource extends WrappingMediaSource {
                 if (Integer.parseInt(part) > 255) return false;
             }
             return true;
+        }
+
+        /** Bare progressive format token (flv, ts, mp4...) to its mime type. */
+        @Nullable
+        private static String progressiveMimeType(String token) {
+            return switch (token) {
+                case "flv" -> "video/x-flv";
+                case "ts", "m2ts", "mts" -> MimeTypes.VIDEO_MP2T;
+                case "mp4", "m4v" -> MimeTypes.VIDEO_MP4;
+                case "mkv" -> MimeTypes.VIDEO_MATROSKA;
+                case "webm" -> MimeTypes.VIDEO_WEBM;
+                case "mov" -> "video/quicktime";
+                case "mp3" -> MimeTypes.AUDIO_MPEG;
+                case "m4a" -> MimeTypes.AUDIO_MP4;
+                case "aac" -> MimeTypes.AUDIO_AAC;
+                default -> null;
+            };
+        }
+
+        /** Progressive mime type for a path's extension, or null. */
+        @Nullable
+        private static String progressiveMimeTypeForPath(String lowerPath) {
+            int dot = lowerPath.lastIndexOf('.');
+            int slash = lowerPath.lastIndexOf('/');
+            if (dot < 0 || dot < slash || dot == lowerPath.length() - 1) return null;
+            return progressiveMimeType(lowerPath.substring(dot + 1));
+        }
+
+        /** True when the extension ends a query parameter value. */
+        private static boolean hasQueryExtension(String lowerQuery, String extension) {
+            int index = lowerQuery.indexOf(extension);
+            while (index >= 0) {
+                int after = index + extension.length();
+                if (after == lowerQuery.length()) return true;
+                char next = lowerQuery.charAt(after);
+                if (next == '&' || next == '#' || next == ';' || next == '%'
+                        || next == '"' || next == '\'') {
+                    return true;
+                }
+                index = lowerQuery.indexOf(extension, index + 1);
+            }
+            return false;
         }
 
         private static boolean hasKnownMediaExtension(@Nullable String path) {
@@ -352,24 +436,30 @@ public final class ContentTypeResolvingMediaSource extends WrappingMediaSource {
                 return null;
             }
             if (Looper.myLooper() != Looper.getMainLooper()) {
-                String result = probe(mediaItem, uri);
+                String result = probe(mediaItem, uri, new ProbeAttempt());
                 if (result == null) rememberProbeFailure(cacheKey);
                 return result;
             }
-            Future<String> future = PROBE_EXECUTOR.submit(() -> probe(mediaItem, uri));
+            ProbeAttempt attempt = new ProbeAttempt();
+            Future<String> future = PROBE_EXECUTOR.submit(() -> probe(mediaItem, uri, attempt));
             try {
                 String result = future.get(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
                 if (result == null) rememberProbeFailure(cacheKey);
                 return result;
             } catch (TimeoutException e) {
-                // The probe thread keeps its own data source and closes
-                // it there; interrupting only abandons the wait.
+                // Abandoning the wait is not enough: the probe thread
+                // stays blocked in read() (OkHttp read timeout is 30s)
+                // holding the gateway's single connection, so the real
+                // playback that follows is rejected. Close its data
+                // source from here to release the connection at once.
                 future.cancel(true);
+                attempt.close();
                 rememberProbeFailure(cacheKey);
                 return null;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 future.cancel(true);
+                attempt.close();
                 return null;
             } catch (ExecutionException e) {
                 rememberProbeFailure(cacheKey);
@@ -382,22 +472,45 @@ public final class ContentTypeResolvingMediaSource extends WrappingMediaSource {
             PROBE_FAILED_AT.put(cacheKey, System.currentTimeMillis());
         }
 
-        @Nullable
-        private String probe(MediaItem mediaItem, Uri uri) {
-            String result = probe(mediaItem, uri, PROBE_BYTES);
-            if (result != null) return result;
-            // Many live gateways reject ranged requests (403/416) or
-            // answer them with an error page, while a plain GET returns
-            // the playlist. Retry unbounded and read only the head;
-            // without this the item falls through to the progressive
-            // extractor and dies with Container Unsupported even
-            // though the same URL plays as HLS/DASH.
-            return probe(mediaItem, uri, C.LENGTH_UNSET);
+        /**
+         * One probe attempt, so a main-thread timeout can close the
+         * data source the probe thread is blocked on and release the
+         * connection immediately instead of after the read timeout.
+         */
+        private static final class ProbeAttempt {
+            @Nullable volatile DataSource dataSource;
+            volatile boolean responded;
+
+            void close() {
+                DataSource source = dataSource;
+                if (source == null) return;
+                try {
+                    source.close();
+                } catch (IOException | RuntimeException ignored) {
+                    // Releasing the probe connection is best-effort.
+                }
+            }
         }
 
         @Nullable
-        private String probe(MediaItem mediaItem, Uri uri, long length) {
+        private String probe(MediaItem mediaItem, Uri uri, ProbeAttempt attempt) {
+            String result = probe(mediaItem, uri, PROBE_BYTES, attempt);
+            if (result != null) return result;
+            // Only a ranged request that never got a response (many
+            // live gateways reject Range with 403/416 while a plain
+            // GET returns the playlist) earns the unbounded retry.
+            // When the ranged probe did answer but the head sniffed as
+            // unknown, a second GET returns the same head -- it only
+            // spends another connection/token on single-connection
+            // gateways, and playback then 404s.
+            if (attempt.responded) return null;
+            return probe(mediaItem, uri, C.LENGTH_UNSET, attempt);
+        }
+
+        @Nullable
+        private String probe(MediaItem mediaItem, Uri uri, long length, ProbeAttempt attempt) {
             DataSource dataSource = dataSourceFactory.createDataSource();
+            attempt.dataSource = dataSource;
             try {
                 DataSpec dataSpec = new DataSpec.Builder()
                         .setUri(uri)
@@ -406,6 +519,7 @@ public final class ContentTypeResolvingMediaSource extends WrappingMediaSource {
                         .setHttpRequestHeaders(extractHeaders(mediaItem))
                         .build();
                 dataSource.open(dataSpec);
+                attempt.responded = true;
                 String fromHeader = mimeTypeFromContentType(
                         firstHeader(dataSource.getResponseHeaders(), "Content-Type"));
                 if (fromHeader != null) return fromHeader;
