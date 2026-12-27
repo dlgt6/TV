@@ -117,7 +117,10 @@ public class OkHttp {
         // from live ones by path; the MPD/DRM path must not change,
         // so its connect/read stay 8s/20s. Plain-live startup is
         // additionally bounded by the player's 5s first-manifest
-        // and 8s first-frame watchdogs.
+        // and 8s first-frame watchdogs. Interceptor.Chain has no
+        // withCallTimeout in OkHttp 5.5.1, so the 12s manifest
+        // call timeout is set on the Call in player(Auth) before
+        // execution; connect/read tightening stays here.
         //
         // The dispatcher limits only govern async calls (streaming
         // loads execute synchronously and are unaffected); widen
@@ -131,11 +134,9 @@ public class OkHttp {
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .addInterceptor(chain -> {
-                    String path = chain.request().url().encodedPath().toLowerCase(java.util.Locale.ROOT);
-                    Response response = path.endsWith(".m3u8") || path.endsWith(".m3u")
+                    Response response = isHlsManifest(chain.request())
                             ? chain.withConnectTimeout(6, TimeUnit.SECONDS)
                                     .withReadTimeout(12, TimeUnit.SECONDS)
-                                    .withCallTimeout(12, TimeUnit.SECONDS)
                                     .proceed(chain.request())
                             : chain.proceed(chain.request());
                     if (chain.request().header(WARM_HEADER) == null) {
@@ -200,7 +201,20 @@ public class OkHttp {
 
     public static Call.Factory player(Auth.Context auth) {
         OkHttpClient client = player();
-        return auth == null ? client : request -> client.newCall(applyAuth(request, auth));
+        return request -> {
+            Request effective = auth == null ? request : applyAuth(request, auth);
+            Call call = client.newCall(effective);
+            // Total manifest budget (see player()): set before
+            // execution so the call watchdog is armed with it.
+            // Segments and MPD/DRM calls keep no call timeout.
+            if (isHlsManifest(effective)) call.timeout().timeout(12, TimeUnit.SECONDS);
+            return call;
+        };
+    }
+
+    private static boolean isHlsManifest(Request request) {
+        String path = request.url().encodedPath().toLowerCase(java.util.Locale.ROOT);
+        return path.endsWith(".m3u8") || path.endsWith(".m3u");
     }
 
     static Request applyAuth(Request request, Auth.Context auth) {
