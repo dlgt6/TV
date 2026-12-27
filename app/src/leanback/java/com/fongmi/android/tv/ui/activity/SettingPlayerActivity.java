@@ -57,7 +57,6 @@ public class SettingPlayerActivity extends BaseActivity implements UaListener, B
         mBinding.preload.setOnClickListener(this::onPreloadSetting);
         mBinding.danmaku.setOnClickListener(this::onDanmaku);
         mBinding.subtitleServices.setOnClickListener(this::onSubtitleServices);
-        mBinding.translationService.setOnClickListener(this::onTranslationService);
         mBinding.ua.setOnClickListener(this::onUa);
     }
 
@@ -135,10 +134,6 @@ public class SettingPlayerActivity extends BaseActivity implements UaListener, B
 
     private void onSubtitleServices(View view) {
         SubtitleServicesActivity.start(this);
-    }
-
-    private void onTranslationService(View view) {
-        TranslationServicesActivity.start(this);
     }
 
     private void onUa(View view) {

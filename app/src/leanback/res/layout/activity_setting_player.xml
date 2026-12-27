@@ -160,7 +160,7 @@
                 android:background="@drawable/selector_item"
                 android:focusable="true"
                 android:focusableInTouchMode="true"
-                android:nextFocusDown="@id/translationService"
+                android:nextFocusDown="@id/subtitleServices"
                 android:orientation="horizontal">
 
                 <com.google.android.material.textview.MaterialTextView
@@ -183,10 +183,8 @@
 
             <androidx.appcompat.widget.LinearLayoutCompat
                 android:id="@+id/subtitleServices"
-                android:layout_width="0dp"
+                android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:layout_marginEnd="16dp"
-                android:layout_weight="1"
                 android:background="@drawable/selector_item"
                 android:focusable="true"
                 android:focusableInTouchMode="true"
@@ -199,28 +197,6 @@
                     android:layout_height="wrap_content"
                     android:layout_marginEnd="16dp"
                     android:text="@string/subtitle_service_title"
-                    android:textColor="@color/white"
-                    android:textSize="18sp" />
-
-            </androidx.appcompat.widget.LinearLayoutCompat>
-
-            <androidx.appcompat.widget.LinearLayoutCompat
-                android:id="@+id/translationService"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="@drawable/selector_item"
-                android:focusable="true"
-                android:focusableInTouchMode="true"
-                android:nextFocusDown="@id/background"
-                android:nextFocusUp="@id/danmaku"
-                android:orientation="horizontal">
-
-                <com.google.android.material.textview.MaterialTextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="16dp"
-                    android:text="@string/translation_service"
                     android:textColor="@color/white"
                     android:textSize="18sp" />
 
@@ -273,7 +249,7 @@
                 android:background="@drawable/selector_item"
                 android:focusable="true"
                 android:focusableInTouchMode="true"
-                android:nextFocusUp="@id/translationService"
+                android:nextFocusUp="@id/subtitleServices"
                 android:orientation="horizontal">
 
                 <com.google.android.material.textview.MaterialTextView
