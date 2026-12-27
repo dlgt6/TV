@@ -1,0 +1,15 @@
+# Rename to signing/signing.properties to use your own signing key.
+# Both the leanback (TV) and mobile workflows use this configuration.
+#
+# storeFile: keystore path relative to the repo root, or relative to signing/
+#            if not found at the repo root. Accepts .jks/.keystore/.p12/.pfx
+#            or a base64-encoded keystore (.b64).
+# storeType: optional; auto-detected from the keystore magic (JKS / PKCS12).
+# keyAlias / storePassword / keyPassword: required for your own keystore.
+#            Defaults without this file: alias=custom, password=fongmi-custom-fixed.
+
+storeFile=signing/release.keystore.b64
+storeType=PKCS12
+keyAlias=custom
+storePassword=fongmi-custom-fixed
+keyPassword=fongmi-custom-fixed
