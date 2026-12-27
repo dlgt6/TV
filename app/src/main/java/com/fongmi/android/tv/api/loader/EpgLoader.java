@@ -14,6 +14,8 @@ import java.io.IOException;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.Call;
@@ -23,6 +25,20 @@ public final class EpgLoader {
 
     private static final String TAG = EpgLoader.class.getSimpleName();
     private static final long REQUEST_BUDGET = TimeUnit.MILLISECONDS.toNanos(Constant.TIMEOUT_EPG - 500);
+    // Failure cooldown, keyed by EPG source (in memory only, never
+    // logged): getEpg runs on every zap, and a dead EPG host (or a
+    // shared XML that contains no entry for the channel) was
+    // re-downloaded and re-parsed in full on every channel select,
+    // competing with the zap it was supposed to decorate. One
+    // failed load now suppresses retries of the same source for a
+    // minute; a success clears it, and a load cancelled by zapping
+    // away never records a failure.
+    static final long FAILURE_COOLDOWN_MS = 60_000;
+    private static final Map<String, Long> FAILED_AT = new ConcurrentHashMap<>();
+
+    static boolean coolingDown(long failedAtMs, long nowMs) {
+        return failedAtMs > 0 && nowMs - failedAtMs < FAILURE_COOLDOWN_MS;
+    }
 
     private final Channel channel;
     private final ZoneId zoneId;
@@ -60,6 +76,8 @@ public final class EpgLoader {
 
     public void load(Runnable onUpdate) {
         if (!canLoad() || !source.startsWith("http")) return;
+        Long failedAt = FAILED_AT.get(source);
+        if (failedAt != null && coolingDown(failedAt, android.os.SystemClock.elapsedRealtime())) return;
         // EPG fetch/parse runs alongside channel startup (the info
         // bar requests it on every zap) and a full XMLTV parse is
         // heavy CPU on a low-end box. Run the whole load at
@@ -69,33 +87,63 @@ public final class EpgLoader {
         int priority = android.os.Process.getThreadPriority(android.os.Process.myTid());
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
         try {
-            if (source.contains(EPG_DATE)) loadDated(onUpdate);
-            else loadShared(onUpdate);
+            boolean loaded = source.contains(EPG_DATE) ? loadDated(onUpdate) : loadShared(onUpdate);
+            if (loaded) FAILED_AT.remove(source);
+            else if (canLoad()) {
+                if (FAILED_AT.size() > 128) FAILED_AT.clear();
+                FAILED_AT.put(source, android.os.SystemClock.elapsedRealtime());
+            }
         } catch (IllegalArgumentException e) {
             Log.w(TAG, "Invalid EPG URL", e);
+            if (canLoad()) FAILED_AT.put(source, android.os.SystemClock.elapsedRealtime());
         } finally {
             android.os.Process.setThreadPriority(priority);
         }
     }
 
-    private void loadDated(Runnable onUpdate) {
+    private boolean loadDated(Runnable onUpdate) {
         long deadline = onUpdate == null ? System.nanoTime() + REQUEST_BUDGET : Long.MAX_VALUE;
         int historyDays = channel.getEpgHistoryDays();
         boolean matchDate = historyDays > 0;
-        loadDay(today, deadline, matchDate, onUpdate);
-        loadDay(today.minusDays(1), deadline, matchDate, onUpdate);
-        loadDay(today.plusDays(1), deadline, matchDate, onUpdate);
-        for (long offset = 2; offset <= historyDays && canLoadUntil(deadline); offset++) loadDay(today.minusDays(offset), deadline, matchDate, onUpdate);
+        // Loaded only when every attempted day landed: a missing
+        // tomorrow/history day otherwise re-downloads on every zap
+        // even though today is cached. Cooling down for a minute
+        // only delays that missing day; today's guide is already
+        // present and keeps showing. Days never attempted (budget
+        // spent / cancelled) do not count either way.
+        Boolean[] results = {
+                loadDay(today, deadline, matchDate, onUpdate),
+                loadDay(today.minusDays(1), deadline, matchDate, onUpdate),
+                loadDay(today.plusDays(1), deadline, matchDate, onUpdate)};
+        boolean loaded = true;
+        boolean attempted = false;
+        for (Boolean result : results) {
+            if (result == null) continue;
+            attempted = true;
+            loaded &= result;
+        }
+        for (long offset = 2; offset <= historyDays && canLoadUntil(deadline); offset++) {
+            Boolean result = loadDay(today.minusDays(offset), deadline, matchDate, onUpdate);
+            if (result != null) {
+                attempted = true;
+                loaded &= result;
+            }
+        }
+        return attempted && loaded;
     }
 
-    private void loadDay(LocalDate day, long deadline, boolean matchDate, Runnable onUpdate) {
-        if (!canLoadUntil(deadline)) return;
+    /** True: cached/saved. False: attempted and failed. Null: not attempted. */
+    private Boolean loadDay(LocalDate day, long deadline, boolean matchDate, Runnable onUpdate) {
+        if (!canLoadUntil(deadline)) return null;
         String date = day.format(Formatters.DATE);
-        if (hasDay(date)) return;
+        if (hasDay(date)) return true;
         String response = read(source.replace(EPG_DATE, date), Math.min(deadline, System.nanoTime() + REQUEST_BUDGET));
-        if (response.isEmpty() || !canLoad()) return;
+        if (!canLoad()) return null;
+        if (response.isEmpty()) return false;
         List<Epg> days = Epg.parseDays(response, channel.getTvgId(), date, zoneId);
-        if (saveDay(days, date, matchDate)) publish(onUpdate);
+        boolean saved = saveDay(days, date, matchDate);
+        if (saved) publish(onUpdate);
+        return saved;
     }
 
     private synchronized boolean saveDay(List<Epg> days, String date, boolean matchDate) {
@@ -114,15 +162,17 @@ public final class EpgLoader {
         return true;
     }
 
-    private void loadShared(Runnable onUpdate) {
-        if (hasDay(today.minusDays(1).toString()) && hasDay(today.toString()) && hasDay(today.plusDays(1).toString())) return;
+    private boolean loadShared(Runnable onUpdate) {
+        if (hasDay(today.minusDays(1).toString()) && hasDay(today.toString()) && hasDay(today.plusDays(1).toString())) return true;
         // Same request budget on both paths: the synchronous caller
         // used to fetch with no deadline, so a slow EPG host held
         // the caller (and a Task pool thread) for the full 30s HTTP
         // timeouts instead of TIMEOUT_EPG.
         String response = read(source, System.nanoTime() + REQUEST_BUDGET);
-        if (!canLoad() || response.isEmpty()) return;
-        if (saveShared(Epg.parseDays(response, channel.getTvgId(), zoneId))) publish(onUpdate);
+        if (!canLoad() || response.isEmpty()) return false;
+        boolean saved = saveShared(Epg.parseDays(response, channel.getTvgId(), zoneId));
+        if (saved) publish(onUpdate);
+        return saved;
     }
 
     private synchronized boolean saveShared(List<Epg> days) {

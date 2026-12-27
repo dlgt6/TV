@@ -81,6 +81,14 @@ final class LocalSherpaAudioTranslation implements RealtimeAudioSession {
     /** Continuous speech may never hit an endpoint; force a final segment. */
     private static final long MAX_SEGMENT_MS = 4_000;
     private static final long TRANSLATE_TIMEOUT_MS = 6_000;
+    // Finals queue on one translation thread in submission order.
+    // A backend slower than the segment rate (LLM, congested free
+    // endpoint) made that queue grow without bound: captions lagged
+    // minutes behind speech, and a closed session still drained
+    // every queued final through a full HTTP call before the
+    // isActive check dropped it. A final that waited this long is
+    // stale -- drop it before translating so the queue recovers to
+    // fresh speech instead of publishing ever-older captions.
     /** Partial translation is throttled and single-flight. */
     private static final long PARTIAL_TRANSLATE_MIN_INTERVAL_MS = 350;
     private static final long PARTIAL_TRANSLATE_TIMEOUT_MS = 2_000;
@@ -717,7 +725,21 @@ final class LocalSherpaAudioTranslation implements RealtimeAudioSession {
         // (including zh-CN/zh-TW) apply immediately.
         TranslationConfig config = readTranslationConfig();
         int epoch = resetEpoch.get();
+        long submittedAtMs = SystemClock.elapsedRealtime();
         Runnable task = () -> {
+            // Check before the HTTP call, not only after it: a
+            // session closed/reset while this final sat in the queue
+            // (zap, stop, pack switch) must not spend a translation
+            // round-trip on a caption that will be dropped anyway.
+            // The synchronous end-of-playback drain (async=false)
+            // runs immediately, so it is never stale here; a
+            // finishing session is still ACTIVE, so its queued
+            // finals keep publishing as before.
+            if (!isActive(gen) || epoch != resetEpoch.get()) return;
+            if (async && !collectTranscript && AudioCaptionBuffer.isStaleFinal(submittedAtMs, SystemClock.elapsedRealtime())) {
+                Log.i(TAG, logPrefix() + " stage=final_dropped reason=stale");
+                return;
+            }
             @Nullable String translated = AudioTranslationSetting.BACKEND_OFF.equals(config.backend()) || "original".equals(config.mode())
                     ? null
                     : translateSegment(config.backend(), source, config.targetLanguage(), TRANSLATE_TIMEOUT_MS);

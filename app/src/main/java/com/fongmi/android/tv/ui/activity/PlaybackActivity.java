@@ -128,6 +128,12 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     private PlaybackService mService;
     private PlaybackServiceConnection serviceConnection;
     private PlaybackResume pendingResume;
+    // Native-live resume: the Exo player is stopped (IDLE) while
+    // the system player owns the channel, so the PlaybackResume
+    // state/item check can never match it. Remember that this
+    // activity paused a playing native channel and resume it on
+    // return instead of leaving it paused on a black surface.
+    private boolean nativeResumePending;
     private boolean playbackReplaced;
     @Nullable private BrowserWebView webView;
     @Nullable private CloudflareDialog webChallengeDialog;
@@ -940,11 +946,18 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
     private void resumePlayback() {
         PlaybackResume resume = pendingResume;
         pendingResume = null;
+        boolean nativeResume = nativeResumePending;
+        nativeResumePending = false;
         if (shouldReclaim()) {
             reclaimPlayback();
         } else {
             attachPlayerView();
-            if (resume == null || mService == null || isFinishing() || isInPictureInPictureMode() || !isOwner() || !isBindingOwner()) return;
+            if (mService == null || isFinishing() || isInPictureInPictureMode() || !isOwner() || !isBindingOwner()) return;
+            if (nativeResume && player().isNativeLiveActive()) {
+                if (!player().getPlayer().getPlayWhenReady()) player().play();
+                return;
+            }
+            if (resume == null) return;
             Player current = player().getPlayer();
             if (!resume.matches(current) || current.getPlayWhenReady() || !canResume(current)) return;
             if (current.getPlaybackState() == Player.STATE_ENDED && isIsoPlaybackOngoing()) current.setPlayWhenReady(true);
@@ -1234,6 +1247,7 @@ public abstract class PlaybackActivity extends BaseActivity implements MediaCont
         Player current = player().getPlayer();
         if (isFinishing() || (pendingResume != null && !pendingResume.matches(current))) pendingResume = null;
         if (!isFinishing() && current != null && current.getPlayWhenReady() && canResume(current) && current.getCurrentMediaItem() != null) pendingResume = new PlaybackResume(current, current.getCurrentMediaItem());
+        nativeResumePending = !isFinishing() && current != null && current.getPlayWhenReady() && player().isNativeLiveActive();
         player().pause();
     }
 

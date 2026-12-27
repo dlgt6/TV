@@ -16,6 +16,12 @@ final class AudioCaptionBuffer {
     private static final long MAX_PENDING_LAG_MS = 4_000;
     private static final long MAX_VISIBLE_MS = 6_000;
     private static final long READING_MS_PER_CHARACTER = 110;
+    /** A final segment queued longer than this is stale; see LocalSherpaAudioTranslation. */
+    static final long FINAL_STALE_MS = 15_000;
+
+    static boolean isStaleFinal(long submittedAtMs, long nowMs) {
+        return nowMs - submittedAtMs > FINAL_STALE_MS;
+    }
 
     private final ArrayDeque<Page> waiting = new ArrayDeque<>();
     private String segment = "";

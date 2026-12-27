@@ -292,6 +292,7 @@ public class PlayerManager implements ParseCallback {
         if (player != null) player.removeListener(listener);
         if (engine != null) engine.removeListener(engineListener);
         nativeActive = false;
+        boundPlayerView = null;
         nativeLive.release();
         if (engine != null) engine.release();
         subtitleTranslation.retainPublications(List.of());
@@ -2027,8 +2028,13 @@ public class PlayerManager implements ParseCallback {
     }
 
     public void play() {
-        if (nativeActive) nativeLive.play();
-        else player.play();
+        if (nativeActive) {
+            // Keep the (stopped) Exo player's playWhenReady in sync:
+            // it is the state the session/UI read, and the native
+            // fallback below inherits it instead of forcing play.
+            player.play();
+            nativeLive.play();
+        } else player.play();
         // Pressing play is also an auto-start trigger: a playback
         // that reached STATE_READY while paused (or before speech
         // settings were saved) must not depend on a later
@@ -2037,8 +2043,10 @@ public class PlayerManager implements ParseCallback {
     }
 
     public void pause() {
-        if (nativeActive) nativeLive.pause();
-        else player.pause();
+        if (nativeActive) {
+            player.pause();
+            nativeLive.pause();
+        } else player.pause();
     }
 
     public void stop() {
@@ -2073,6 +2081,9 @@ public class PlayerManager implements ParseCallback {
     }
 
     public void clearMediaItems() {
+        // Clearing the Exo playlist alone left a native-live
+        // channel playing (audio + surface) with nativeActive set.
+        stopNativeLive();
         playbackReporter.clear();
         playbackSource = null;
         startupTimeout.cancel();
@@ -2213,6 +2224,15 @@ public class PlayerManager implements ParseCallback {
 
     public void unbindPlayerView(PlayerView playerView) {
         liveSubtitleOverlay.unbind(playerView);
+        // The manager outlives the activity (service): keeping the
+        // bound view leaked the destroyed activity and let a later
+        // zap attach the native player to its dead surface instead
+        // of falling back to Exo. Drop both references; the next
+        // bindPlayerView re-attaches.
+        if (boundPlayerView == playerView) {
+            boundPlayerView = null;
+            nativeLive.detach();
+        }
     }
 
     public void resetTrack() {
@@ -2637,9 +2657,10 @@ public class PlayerManager implements ParseCallback {
         if (!nativeLive.attach(boundPlayerView)) return false;
         nativeActive = true;
         long attempt = ++nativeAttempt;
+        boolean playWhenReady = player.getPlayWhenReady();
         player.stop();
         callback.onNativeStateChanged(Player.STATE_BUFFERING);
-        nativeLive.start(App.get(), spec.getUrl(), spec.getHeaders(), new NativeLivePlayer.Callback() {
+        nativeLive.start(App.get(), spec.getUrl(), spec.getHeaders(), playWhenReady, new NativeLivePlayer.Callback() {
             @Override
             public void onRenderingStart() {
                 if (attempt != nativeAttempt || !nativeActive) return;
@@ -2665,7 +2686,10 @@ public class PlayerManager implements ParseCallback {
                 // accounts never see both at once).
                 NativeLiveRoute.learnFailure(spec, NativeLiveRoute.ENGINE_NATIVE);
                 Log.w("NativeLive", "falling back to Exo, no error card");
-                loadMediaItem(C.TIME_UNSET, true, true, true);
+                // Inherit the user's play intent: a channel paused
+                // (or backgrounded) during the native attempt must
+                // not start playing just because it fell back.
+                loadMediaItem(C.TIME_UNSET, true, true, player.getPlayWhenReady());
                 watchPreparation(startupTimeoutMs);
             }
         });

@@ -27,8 +27,13 @@ import java.util.Map;
 public final class NativeLivePlayer {
 
     private static final String TAG = "NativeLive";
-    private static final long RENDER_TIMEOUT_MS = 3_000;
-    private static final long PREPARE_TIMEOUT_MS = 8_000;
+    // No-picture budget: prepare must land within 5s of start and
+    // rendering must start within 2s of prepared (the 5s prepare
+    // timer also caps the total, so a late prepare cannot stretch
+    // the zap). Failure releases this instance before the Exo
+    // fallback opens its connection.
+    private static final long RENDER_TIMEOUT_MS = 2_000;
+    private static final long PREPARE_TIMEOUT_MS = 5_000;
 
     public interface Callback {
         void onRenderingStart();
@@ -42,9 +47,35 @@ public final class NativeLivePlayer {
     @Nullable private Callback callback;
     private int session;
     private boolean rendering;
+    private boolean prepared;
+    // Desired play state, independent of rendering: a pause that
+    // lands while the system player is still preparing (remote
+    // pause, activity onStop) used to be dropped -- pause() only
+    // acted once rendering, and onPrepared started unconditionally,
+    // so the channel began playing in the background and the
+    // no-picture timers then failed it into an Exo fallback that
+    // also forced play. The intent is recorded here and honoured
+    // at prepared/rendering time; the timers only run while the
+    // intent is to play.
+    private boolean playWhenReady = true;
 
     public boolean isRendering() {
         return rendering;
+    }
+
+    public boolean isPlayWhenReady() {
+        return playWhenReady;
+    }
+
+    /** Detach the surface (view unbound/destroyed); playback state is kept. */
+    public void detach() {
+        holder = null;
+        if (player != null) {
+            try {
+                player.setDisplay(null);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     /** Attach to the PlayerView surface; keep it across zaps. */
@@ -68,9 +99,11 @@ public final class NativeLivePlayer {
         return true;
     }
 
-    public void start(Context context, String url, @Nullable Map<String, String> headers, Callback callback) {
+    public void start(Context context, String url, @Nullable Map<String, String> headers, boolean playWhenReady, Callback callback) {
         int current = ++session;
         rendering = false;
+        prepared = false;
+        this.playWhenReady = playWhenReady;
         this.callback = callback;
         cancelTimeouts();
         MediaPlayer mp = ensurePlayer();
@@ -91,21 +124,16 @@ public final class NativeLivePlayer {
             }
             mp.setOnPreparedListener(p -> {
                 if (current != session) return;
-                try {
-                    p.start();
-                } catch (Exception e) {
-                    fail(current, false);
-                    return;
-                }
+                prepared = true;
                 if (holder != null) {
                     try {
                         p.setDisplay(holder);
                     } catch (Exception ignored) {
                     }
                 }
-                handler.postDelayed(() -> {
-                    if (current == session && !rendering) fail(current, false);
-                }, RENDER_TIMEOUT_MS);
+                if (!playWhenReady) return;
+                if (!startPrepared(p, current)) return;
+                armRenderTimeout(current);
             });
             mp.setOnInfoListener((p, what, extra) -> {
                 if (current != session) return false;
@@ -133,19 +161,42 @@ public final class NativeLivePlayer {
             if (headers == null || headers.isEmpty()) mp.setDataSource(context, Uri.parse(url));
             else mp.setDataSource(context, Uri.parse(url), headers);
             mp.prepareAsync();
-            handler.postDelayed(() -> {
-                if (current == session && !rendering) fail(current, false);
-            }, PREPARE_TIMEOUT_MS);
+            armPrepareTimeout(current);
         } catch (Exception e) {
             Log.w(TAG, "native start failed: " + e.getMessage());
             fail(current, false);
         }
     }
 
+    private boolean startPrepared(MediaPlayer p, int current) {
+        try {
+            p.start();
+            return true;
+        } catch (Exception e) {
+            fail(current, false);
+            return false;
+        }
+    }
+
+    private void armPrepareTimeout(int current) {
+        handler.postDelayed(() -> {
+            if (current != session || rendering || prepared) return;
+            // Paused while preparing: not a failure. play() re-arms.
+            if (playWhenReady) fail(current, false);
+        }, PREPARE_TIMEOUT_MS);
+    }
+
+    private void armRenderTimeout(int current) {
+        handler.postDelayed(() -> {
+            if (current == session && !rendering && playWhenReady) fail(current, false);
+        }, RENDER_TIMEOUT_MS);
+    }
+
     private void fail(int current, boolean serverDied) {
         if (current != session) return;
         session++;
         rendering = false;
+        prepared = false;
         cancelTimeouts();
         // Failure path releases: the next attempt is a fresh instance.
         releasePlayer();
@@ -158,6 +209,7 @@ public final class NativeLivePlayer {
     public void park() {
         session++;
         rendering = false;
+        prepared = false;
         callback = null;
         cancelTimeouts();
         if (player != null) {
@@ -170,7 +222,9 @@ public final class NativeLivePlayer {
     }
 
     public void pause() {
-        if (player != null && rendering) {
+        playWhenReady = false;
+        cancelTimeouts();
+        if (player != null && prepared) {
             try {
                 player.pause();
             } catch (Exception ignored) {
@@ -179,17 +233,28 @@ public final class NativeLivePlayer {
     }
 
     public void play() {
-        if (player != null && rendering) {
-            try {
-                player.start();
-            } catch (Exception ignored) {
+        playWhenReady = true;
+        if (player == null || rendering) {
+            if (player != null && rendering) {
+                try {
+                    player.start();
+                } catch (Exception ignored) {
+                }
             }
+            return;
         }
+        int current = session;
+        if (!prepared) {
+            armPrepareTimeout(current);
+            return;
+        }
+        if (startPrepared(player, current)) armRenderTimeout(current);
     }
 
     public void release() {
         session++;
         rendering = false;
+        prepared = false;
         callback = null;
         cancelTimeouts();
         releasePlayer();
