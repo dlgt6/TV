@@ -65,3 +65,11 @@ __pycache__/
 Thumbs.db
 Desktop.ini
 custom-release.keystore
+
+# Signing files intentionally committed for GitHub Actions builds
+!signing/*.jks
+!signing/*.keystore
+!signing/*.p12
+!signing/*.pfx
+!signing/*.properties
+!signing/*.b64
