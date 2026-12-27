@@ -31,7 +31,9 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.trackselection.PreloadAudioTrackSelection;
 import androidx.media3.exoplayer.trackselection.SecondaryTextTrackSelector;
 import androidx.media3.exoplayer.trackselection.TrackSelector;
+import androidx.annotation.NonNull;
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
 
 import com.fongmi.android.tv.App;
 import com.fongmi.android.tv.bean.Track;
@@ -107,7 +109,7 @@ final class ExoPlayerSession {
         this.libassPlaybackSession = createLibassPlaybackSession();
         this.subtitleTranscriptSession = new SubtitleTranscriptSession();
         this.subtitleTranscriptSession.setLoader(new SubtitleFileContent());
-        this.mediaSourceFactorySupplier = ExoMediaSourceFactory.supplier(libassPlaybackSession, subtitleTranscriptSession, new DefaultLoadErrorHandlingPolicy());
+        this.mediaSourceFactorySupplier = ExoMediaSourceFactory.supplier(libassPlaybackSession, subtitleTranscriptSession, new FastRetryLoadErrorHandlingPolicy());
         DefaultPreloadManager.Builder builder = createPreloadManagerBuilder(audioProcessor, secondaryTextTrackSelectorFactory, secondaryTextOutput);
         this.preloadManager = builder.build();
         this.player = ExoUtil.buildPlayer(builder, priorityTaskManager);
@@ -294,4 +296,24 @@ final class ExoPlayerSession {
         return manager != null && manager.isLowRamDevice() ? LIBASS_LOW_RAM_MAX_RENDER_PIXELS : LIBASS_MAX_RENDER_PIXELS;
     }
 
+    /**
+     * Default retry counts, but the delay between load retries is
+     * capped at 1s. The stock policy backs off several seconds per
+     * retry, so a transient segment/manifest failure at startup
+     * (live-edge segment not yet published, gateway hiccup) turns
+     * into many seconds of spinner even though the next attempt
+     * would succeed immediately. Fatal errors (C.TIME_UNSET) and
+     * the minimum retry counts are unchanged, as is DRM handling
+     * (licence loads do not go through this policy).
+     */
+    private static final class FastRetryLoadErrorHandlingPolicy extends DefaultLoadErrorHandlingPolicy {
+
+        private static final long MAX_RETRY_DELAY_MS = 1_000;
+
+        @Override
+        public long getRetryDelayMsFor(@NonNull LoadErrorHandlingPolicy.LoadErrorInfo info) {
+            long delay = super.getRetryDelayMsFor(info);
+            return delay == C.TIME_UNSET ? delay : Math.min(delay, MAX_RETRY_DELAY_MS);
+        }
+    }
 }

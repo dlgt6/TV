@@ -21,8 +21,10 @@ import com.google.gson.JsonObject;
 
 import java.io.InterruptedIOException;
 import java.net.SocketTimeoutException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -152,10 +154,25 @@ abstract class BaseConfig {
         JsonElement element = object.get(key);
         if (element.isJsonObject()) return new JsonArray();
         if (element.isJsonPrimitive()) element = fetch(element.getAsString());
+        // A config may split headers/proxy/rules/doh across several
+        // remote JSON files. Fetching them one by one serialised
+        // their latencies (each up to the 30s HTTP timeout) into
+        // startup; fetch concurrently on the large pool (this runs
+        // on the small Task pool, so blocking it on its own queue
+        // could deadlock) and merge in the original order.
+        List<JsonElement> items = new ArrayList<>();
+        element.getAsJsonArray().forEach(items::add);
+        List<CompletableFuture<JsonArray>> pending = new ArrayList<>(items.size());
+        for (JsonElement item : items) {
+            pending.add(item.isJsonPrimitive()
+                    ? CompletableFuture.supplyAsync(() -> fetch(item.getAsString()), Task.largeExecutor())
+                    : null);
+        }
         JsonArray result = new JsonArray();
-        for (JsonElement item : element.getAsJsonArray()) {
-            if (item.isJsonPrimitive()) result.addAll(fetch(item.getAsString()));
-            else if (item.isJsonObject()) result.add(item);
+        for (int i = 0; i < items.size(); i++) {
+            CompletableFuture<JsonArray> future = pending.get(i);
+            if (future != null) result.addAll(future.join());
+            else if (items.get(i).isJsonObject()) result.add(items.get(i));
         }
         return result;
     }

@@ -15,6 +15,7 @@ import com.bumptech.glide.module.AppGlideModule;
 import com.github.catvod.net.OkHttp;
 
 import java.io.InputStream;
+import java.util.concurrent.TimeUnit;
 
 @GlideModule
 public class OkGlideModule extends AppGlideModule {
@@ -26,6 +27,15 @@ public class OkGlideModule extends AppGlideModule {
 
     @Override
     public void registerComponents(@NonNull Context context, @NonNull Glide glide, Registry registry) {
-        registry.replace(GlideUrl.class, InputStream.class, new OkHttpUrlLoader.Factory(OkHttp.client()));
+        // Derived client (shared pool/dispatcher/interceptors) with
+        // image-appropriate timeouts: a dead poster host used to hold
+        // one of Glide's few source threads for the shared client's
+        // 30s connect + 30s read, stalling the whole poster grid
+        // behind it. 10s/15s still covers slow image CDNs.
+        registry.replace(GlideUrl.class, InputStream.class, new OkHttpUrlLoader.Factory(
+                OkHttp.client().newBuilder()
+                        .connectTimeout(10, TimeUnit.SECONDS)
+                        .readTimeout(15, TimeUnit.SECONDS)
+                        .build()));
     }
 }

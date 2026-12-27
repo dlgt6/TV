@@ -22,7 +22,12 @@ import java.util.function.Consumer;
 
 public class Task {
 
-    private static final ListeningExecutorService executor = MoreExecutors.listeningDecorator(Executors.newFixedThreadPool(5));
+    // 8, not 5: this pool carries config loads (VOD+live+wall),
+    // home/detail/player content, live playlist + XML EPG + per-
+    // channel EPG and zap URL resolution, nearly all blocked on
+    // network I/O. At 5, a slow EPG/XML/config load queued the
+    // next user action (zap, open detail) behind it for seconds.
+    private static final ListeningExecutorService executor = MoreExecutors.listeningDecorator(Executors.newFixedThreadPool(8));
     private static final ListeningExecutorService largeExecutor = MoreExecutors.listeningDecorator(Executors.newFixedThreadPool(20));
     private static final ListeningExecutorService serialExecutor = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor());
     private static final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();

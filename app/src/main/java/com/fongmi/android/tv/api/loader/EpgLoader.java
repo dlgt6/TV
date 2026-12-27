@@ -106,7 +106,11 @@ public final class EpgLoader {
 
     private void loadShared(Runnable onUpdate) {
         if (hasDay(today.minusDays(1).toString()) && hasDay(today.toString()) && hasDay(today.plusDays(1).toString())) return;
-        String response = onUpdate == null ? OkHttp.string(source) : read(source, System.nanoTime() + REQUEST_BUDGET);
+        // Same request budget on both paths: the synchronous caller
+        // used to fetch with no deadline, so a slow EPG host held
+        // the caller (and a Task pool thread) for the full 30s HTTP
+        // timeouts instead of TIMEOUT_EPG.
+        String response = read(source, System.nanoTime() + REQUEST_BUDGET);
         if (!canLoad() || response.isEmpty()) return;
         if (saveShared(Epg.parseDays(response, channel.getTvgId(), zoneId))) publish(onUpdate);
     }

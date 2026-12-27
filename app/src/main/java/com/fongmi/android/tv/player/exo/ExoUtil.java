@@ -61,10 +61,22 @@ public final class ExoUtil {
         return player;
     }
 
+    // Start/resume thresholds below the media3 defaults (2500/5000ms):
+    // with chunkless HLS preparation the first segment is usually
+    // already arriving, and waiting for 2.5s of media (5s after a
+    // rebuffer) is pure spinner time on every zap / VOD start,
+    // especially at forced-highest bitrate. 1000/2000ms still leaves
+    // a full second of media in hand before rendering. The user's
+    // buffer multiplier keeps scaling only min/max (how far ahead to
+    // load), not the start threshold. MPD/DRM handling is untouched;
+    // these thresholds are the shared LoadControl's, as before.
+    private static final int BUFFER_FOR_PLAYBACK_MS = 1_000;
+    private static final int BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 2_000;
+
     static LoadControl buildLoadControl(int maxPreloadBufferBytes) {
         int buffer = PlayerSetting.getBuffer();
         return new DefaultLoadControl.Builder()
-                .setBufferDurationsMsForStreaming(DefaultLoadControl.DEFAULT_MIN_BUFFER_MS * buffer, DefaultLoadControl.DEFAULT_MAX_BUFFER_MS * buffer, DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS, DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
+                .setBufferDurationsMsForStreaming(DefaultLoadControl.DEFAULT_MIN_BUFFER_MS * buffer, DefaultLoadControl.DEFAULT_MAX_BUFFER_MS * buffer, BUFFER_FOR_PLAYBACK_MS, BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
                 .setBufferDurationsMsForLocalPlayback(DefaultLoadControl.DEFAULT_MIN_BUFFER_FOR_LOCAL_PLAYBACK_MS * buffer, DefaultLoadControl.DEFAULT_MAX_BUFFER_FOR_LOCAL_PLAYBACK_MS * buffer, DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_FOR_LOCAL_PLAYBACK_MS, DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_FOR_LOCAL_PLAYBACK_MS)
                 .setPlayerTargetBufferBytes(PlayerId.PRELOAD.name, maxPreloadBufferBytes)
                 .build();

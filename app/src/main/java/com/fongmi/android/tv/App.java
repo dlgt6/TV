@@ -126,7 +126,18 @@ public class App extends Application implements Application.ActivityLifecycleCal
 
     private void cleanRuntime() {
         if (!isMainProcess()) return;
-        for (RuntimeModule module : RuntimeModule.values()) if (module != RuntimeModule.NODEJS) cleanRuntime(module);
+        // Deleting old runtime generations (and reading each module's
+        // metadata) is filesystem work that used to run on the main
+        // thread during Application.onCreate, delaying first frame
+        // on slow eMMC. It is pure cleanup: RuntimeModule.clean()
+        // and prepare()/load() are synchronized per module and clean
+        // no-ops once a module is loaded, so running it on a
+        // background thread cannot race a later load.
+        Thread thread = new Thread(() -> {
+            for (RuntimeModule module : RuntimeModule.values()) if (module != RuntimeModule.NODEJS) cleanRuntime(module);
+        }, "runtime-clean");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private void cleanRuntime(RuntimeModule module) {

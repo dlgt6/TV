@@ -33,11 +33,9 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.net.HttpHeaders;
 
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 import jahirfiquitiva.libs.textdrawable.TextDrawable;
@@ -47,7 +45,12 @@ public class ImgUtil {
     private static final int MAX_CACHE_SIZE = 16 * 1024 * 1024;
     private static final int MAX_DATA_URI_LENGTH = 8 * 1024 * 1024;
     private static final Pattern IMAGE_MIME = Pattern.compile("image/[a-z0-9.+-]+");
-    private static final Set<String> failed = Collections.synchronizedSet(new HashSet<>());
+    // Failed image URLs are remembered only briefly: a transient
+    // failure (host hiccup, network switch) used to blacklist the
+    // poster/logo for the whole process lifetime, so it never
+    // retried even after the network recovered.
+    private static final long FAILED_TTL_MS = 5 * 60 * 1000;
+    private static final Map<String, Long> failed = new ConcurrentHashMap<>();
     private static final Cache<String, Image> CACHE = CacheBuilder.newBuilder().maximumWeight(MAX_CACHE_SIZE).weigher((String key, Image value) -> value.data().length).build();
 
     public static void logo(ImageView view) {
@@ -87,12 +90,20 @@ public class ImgUtil {
             return;
         }
         if (!vod) view.setVisibility(View.VISIBLE);
-        if (TextUtils.isEmpty(url) || failed.contains(url)) {
+        if (TextUtils.isEmpty(url) || isFailed(url)) {
             Glide.with(view).clear(view);
             view.setImageDrawable(getTextDrawable(text, vod));
             return;
         }
         loadImage(text, url, view, vod);
+    }
+
+    private static boolean isFailed(String url) {
+        Long at = failed.get(url);
+        if (at == null) return false;
+        if (System.currentTimeMillis() - at < FAILED_TTL_MS) return true;
+        failed.remove(url, at);
+        return false;
     }
 
     private static void loadImage(String text, String url, ImageView view, boolean vod) {
@@ -171,7 +182,8 @@ public class ImgUtil {
             @Override
             public boolean onLoadFailed(@Nullable GlideException e, Object model, @NonNull Target<Drawable> target, boolean isFirstResource) {
                 view.setImageDrawable(getTextDrawable(text, vod));
-                failed.add(url);
+                if (failed.size() > 512) failed.clear();
+                failed.put(url, System.currentTimeMillis());
                 return true;
             }
 

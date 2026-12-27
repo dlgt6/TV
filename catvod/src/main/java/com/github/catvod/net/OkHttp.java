@@ -85,7 +85,19 @@ public class OkHttp {
 
     public static synchronized OkHttpClient player() {
         if (get().player != null) return get().player;
-        return get().player = isolatedBuilder().build();
+        // Playback-only client: the shared 30s connect/read timeouts
+        // mean a dead or stalled segment host spins for the full
+        // startup timeout (15s) before anything can retry, and a
+        // mid-stream stall waits 30s before the load-error policy
+        // even sees a failure. 8s to connect and 20s of read
+        // inactivity are still generous for segment/manifest loads
+        // (read timeout is per-read inactivity, not total transfer),
+        // and failures then reach the retry policy sooner. API /
+        // spider traffic keeps the shared 30s client.
+        return get().player = isolatedBuilder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .build();
     }
 
     public static Call.Factory player(Auth.Context auth) {
