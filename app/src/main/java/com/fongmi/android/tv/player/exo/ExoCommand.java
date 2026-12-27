@@ -71,6 +71,10 @@ public final class ExoCommand {
             return;
         }
         WeakReference<PlayerView> viewRef = new WeakReference<>(playerView);
+        // ValueAnimator.cancel() invokes both onAnimationCancel and
+        // onAnimationEnd; never apply the target when an animation was
+        // cancelled (otherwise a new pinch or command gets overwritten).
+        boolean[] cancelled = {false};
         ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
         animator.setDuration(durationMs);
         animator.setInterpolator(new DecelerateInterpolator());
@@ -93,11 +97,12 @@ public final class ExoCommand {
                 PlayerView view = viewRef.get();
                 if (view == null) return;
                 TRANSFORM_ANIMATIONS.remove(view);
-                setVideoTransform(view, target);
+                if (!cancelled[0]) setVideoTransform(view, target);
             }
 
             @Override
             public void onAnimationCancel(Animator animation) {
+                cancelled[0] = true;
                 PlayerView view = viewRef.get();
                 if (view != null) TRANSFORM_ANIMATIONS.remove(view);
             }
@@ -141,12 +146,12 @@ public final class ExoCommand {
         switch (parsed.property) {
             case "video-scale-x", "video-scale-y" -> {
                 if (playerView == null || playerView.getPlayer() != player || playerView.getVideoSurfaceView() == null) return Result.UNAVAILABLE;
-                VideoTransform current = VIDEO_TRANSFORMS.getOrDefault(playerView, new VideoTransform(1, 1, 0, 0));
+                finishVideoTransformAnimation(playerView);
+                VideoTransform current = getVideoTransform(playerView);
                 boolean horizontal = parsed.property.equals("video-scale-x");
                 float scale = (float) propertyValue(parsed, horizontal ? current.scaleX : current.scaleY);
-                VIDEO_TRANSFORMS.put(playerView, new VideoTransform(horizontal ? scale : current.scaleX,
+                setVideoTransform(playerView, new VideoTransform(horizontal ? scale : current.scaleX,
                         horizontal ? current.scaleY : scale, current.panX, current.panY));
-                applyVideoTransform(playerView, player);
             }
             case "video-aspect-override" -> {
                 if (playerView == null || playerView.getPlayer() != player || playerView.getVideoSurfaceView() == null) return Result.UNAVAILABLE;
@@ -214,18 +219,20 @@ public final class ExoCommand {
     private static void applyVideoTransform(PlayerView playerView, Player player) {
         View surface = playerView.getVideoSurfaceView();
         if (surface == null) return;
-        VideoTransform transform = VIDEO_TRANSFORMS.getOrDefault(playerView, new VideoTransform(1, 1, 0, 0));
+        VideoTransform transform = getVideoTransform(playerView);
         float aspectRatio = VIDEO_ASPECT_RATIOS.getOrDefault(playerView, 0.0f);
         float aspectScaleX = 1.0f;
-        if (aspectRatio > 0 && player.getVideoSize().width > 0 && player.getVideoSize().height > 0) {
+        if (aspectRatio > 0 && player != null && player.getVideoSize().width > 0 && player.getVideoSize().height > 0) {
             float nativeRatio = player.getVideoSize().width * player.getVideoSize().pixelWidthHeightRatio
                     / player.getVideoSize().height;
             if (nativeRatio > 0) aspectScaleX = aspectRatio / nativeRatio;
         }
+        // TouchInput stores panX/panY normalized by the scaled content size,
+        // so the pixel translation must include the scale factors.
         surface.setScaleX(transform.scaleX * aspectScaleX);
         surface.setScaleY(transform.scaleY);
-        surface.setTranslationX(transform.panX * surface.getWidth());
-        surface.setTranslationY(transform.panY * surface.getHeight());
+        surface.setTranslationX(transform.panX * surface.getWidth() * transform.scaleX);
+        surface.setTranslationY(transform.panY * surface.getHeight() * transform.scaleY);
     }
 
     private static Result executeAudioTrack(Player player, Parsed parsed) {
