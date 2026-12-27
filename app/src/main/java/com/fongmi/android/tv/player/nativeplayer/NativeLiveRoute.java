@@ -82,9 +82,23 @@ public final class NativeLiveRoute {
         return codec.contains("avs2") || codec.contains("avs3");
     }
 
+    // Failure-round cap + cooldown for every native entry (see
+    // NativeRouteGate): the demotion below never covered the
+    // rtp/udp/rtsp gate, so a failing system player was re-entered
+    // on every refresh/zap, mediaserver deaths included.
+    private static final NativeRouteGate NATIVE_GATE = new NativeRouteGate();
+
+    private static boolean nativeGateAllows(PlaySpec spec) {
+        return spec == null || TextUtils.isEmpty(spec.getUrl())
+                || NATIVE_GATE.allows(hash(spec.getUrl()), System.currentTimeMillis());
+    }
+
     /** rtp/udp/rtsp: Exo cannot identify the codec, native first. */
     public static boolean nativeFirstWithoutProbe(PlaySpec spec) {
         if (!eligible(spec)) return false;
+        // Cooling down after repeated native failures: no native
+        // entry this tune -- Exo / next line / error path decides.
+        if (!nativeGateAllows(spec)) return false;
         String scheme = Uri.parse(spec.getUrl()).getScheme();
         scheme = scheme == null ? "" : scheme.toLowerCase(Locale.ROOT);
         return scheme.equals("rtp") || scheme.equals("udp") || scheme.equals("rtsp");
@@ -166,6 +180,8 @@ public final class NativeLiveRoute {
 
     /** Record a combination that actually showed a picture. */
     public static void learnRendered(PlaySpec spec, String engine) {
+        // Pictured: the channel's native failure rounds are forgotten.
+        if (spec != null && !TextUtils.isEmpty(spec.getUrl())) NATIVE_GATE.clear(hash(spec.getUrl()));
         clearFailure(spec, engine);
         learnRoute(spec, engine, true);
     }
@@ -190,6 +206,9 @@ public final class NativeLiveRoute {
         if (formOf(spec).equals("http-mpd")) return;
         String hash = hash(spec.getUrl());
         long now = System.currentTimeMillis();
+        // Native failure rounds feed the cooldown gate (every native
+        // entry, rtp/udp/rtsp included); Exo failures do not.
+        if (ENGINE_NATIVE.equals(engine)) NATIVE_GATE.recordFailure(hash, now);
         int failures = 1;
         StringBuilder kept = new StringBuilder();
         int count = 0;
@@ -284,6 +303,10 @@ public final class NativeLiveRoute {
         // native-first regardless (Exo cannot demux them), that
         // gate is nativeFirstWithoutProbe, not this one.
         if (isDemoted(spec.getUrl(), ENGINE_NATIVE)) return false;
+        // Cooling down after repeated native failures: Exo demuxes
+        // first; the AVS identification switch re-checks this gate
+        // through startNativeLive, so it cannot bounce straight back.
+        if (!nativeGateAllows(spec)) return false;
         String verified = verifiedEngine(spec);
         if (ENGINE_NATIVE.equals(verified)) return true;
         if (ENGINE_EXO.equals(verified)) return false;
