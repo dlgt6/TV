@@ -94,6 +94,8 @@ public class LivePlaybackController {
 
     public void reset() {
         dataSource.cancelUrl();
+        pendingRecheckRequest = null;
+        pendingRecheckError = null;
         state.reset();
     }
 
@@ -389,6 +391,11 @@ public class LivePlaybackController {
     private boolean requestPlayback(LivePlayRequest request, boolean showProgress, boolean retry) {
         if (!host.isPlaybackServiceReady()) return false;
         state.setPendingRequest(request);
+        // A new resolve supersedes any error deferred behind the
+        // previous pending request; keeping it would make this
+        // request's stale recheck replay the old error (reset +
+        // next line) instead of re-driving the resolve.
+        pendingRecheckError = null;
         host.preparePlaybackForRefresh(retry);
         if (request.isCatchup()) host.hideProgramGuide();
         if (showProgress) host.showProgress();
@@ -399,6 +406,14 @@ public class LivePlaybackController {
             state.clearPending();
             return false;
         }
+        // Arm the stale recheck at creation, not only when an
+        // error/refresh happens to arrive while pending: a lost
+        // result otherwise left playbackEnded / service-ready /
+        // a plain zap with a pending request nothing re-drove --
+        // spinner until the user zapped again. A result that
+        // arrives normally clears/changes the pending request and
+        // the recheck no-ops.
+        armPendingRecheck(null);
         return true;
     }
 

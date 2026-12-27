@@ -164,7 +164,10 @@ public final class ContentTypeResolvingMediaSource extends WrappingMediaSource {
                                 ? MimeTypes.APPLICATION_M3U8 : loopbackMimeType)
                         .build();
             }
-            String cacheKey = uri.toString();
+            // Hash the URI for the cache key: signed live URLs carry
+            // tokens that must not sit in a process-lifetime map,
+            // and a changed token is a different stream anyway.
+            String cacheKey = cacheKey(uri);
             String resolvedMimeType = RESOLVED_MIME_TYPES.get(cacheKey);
             if (resolvedMimeType == null) {
                 resolvedMimeType = probeOffMainThread(mediaItem, uri, cacheKey);
@@ -464,6 +467,18 @@ public final class ContentTypeResolvingMediaSource extends WrappingMediaSource {
             } catch (ExecutionException e) {
                 rememberProbeFailure(cacheKey);
                 return null;
+            }
+        }
+
+        private static String cacheKey(Uri uri) {
+            try {
+                byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(uri.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                StringBuilder hex = new StringBuilder();
+                for (byte b : digest) hex.append(String.format(Locale.ROOT, "%02x", b));
+                return hex.toString();
+            } catch (Exception e) {
+                return Integer.toHexString(uri.toString().hashCode());
             }
         }
 

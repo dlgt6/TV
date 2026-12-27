@@ -3,6 +3,7 @@ package com.fongmi.android.tv.player.exo;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.net.Uri;
+import android.os.Build;
 import android.text.TextUtils;
 import android.util.Log;
 import android.util.SparseArray;
@@ -124,17 +125,28 @@ final class AvsHardware {
     @Nullable
     static Kind kindForPmt(int streamType, @Nullable byte[] descriptors) {
         Kind kind = kindForStreamType(streamType);
-        return kind != null ? kind : kindForDescriptors(descriptors);
+        return kind != null ? kind : kindForDescriptors(streamType, descriptors);
     }
 
-    /** The AVS kind a registration descriptor (tag 0x05) names, or null. */
+    /**
+     * The AVS kind the ES descriptors name, or null: a registration
+     * descriptor (tag 0x05), or the AVS2 video descriptor (tag
+     * 0x40) some muxers write instead. Tag 0x40 is only trusted on
+     * a private stream_type (0x06 / user-private 0x80+): descriptor
+     * tags are reused across specifications, and an 0x40 on a
+     * standard H.264/HEVC entry is not an AVS2 declaration.
+     */
     @Nullable
-    static Kind kindForDescriptors(@Nullable byte[] descriptors) {
+    static Kind kindForDescriptors(int streamType, @Nullable byte[] descriptors) {
         if (descriptors == null) return null;
+        boolean privateType = streamType == 0x06 || streamType >= 0x80;
         int i = 0;
         while (i + 2 <= descriptors.length) {
             int tag = descriptors[i] & 0xFF;
             int length = descriptors[i + 1] & 0xFF;
+            if (tag == 0x40 && privateType && length >= 1 && i + 2 + length <= descriptors.length) {
+                return Kind.AVS2;
+            }
             if (tag == 0x05 && length >= 4 && i + 6 <= descriptors.length) {
                 String id = new String(descriptors, i + 2, 4, StandardCharsets.US_ASCII)
                         .toLowerCase(Locale.ROOT);
@@ -187,6 +199,11 @@ final class AvsHardware {
 
     private static final Map<Kind, String> PROBED = new EnumMap<>(Kind.class);
     private static final Map<Kind, Boolean> PROBE_DONE = new EnumMap<>(Kind.class);
+    // The box's hardware decoder list, scanned once for all kinds:
+    // probing per kind re-ran the full MediaCodecList scan (with a
+    // MediaCodecUtil query per codec/type) up to three times on
+    // the first AVS tunes.
+    @Nullable private static List<String[]> hardwareCache;
 
     /**
      * The MIME type to label {@code kind} with: the one this box's hardware
@@ -201,7 +218,7 @@ final class AvsHardware {
             PROBE_DONE.put(kind, true);
             if (mime != null) PROBED.put(kind, mime);
             if (mime != null) {
-                Log.i(TAG, kind.label + ": box hardware decoder " + decoderName(mime)
+                Log.i(TAG, kind.label + ": box hardware decoder " + decoderName(kind, mime)
                         + " (" + mime + ")");
             } else {
                 Log.w(TAG, kind.label + ": no hardware decoder registered on this box, "
@@ -212,64 +229,103 @@ final class AvsHardware {
         return mime != null ? mime : kind.canonicalMime;
     }
 
+    /**
+     * Name of the eligible hardware decoder for the log, from the
+     * cached scan: MStar components are excluded for AVS2/AVS3, so
+     * the log never names a decoder hardwareFirst will refuse to
+     * open as if it were the one that will be called.
+     */
     @Nullable
-    private static String decoderName(String mime) {
-        try {
-            List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo> infos =
-                    MediaCodecUtil.getDecoderInfos(mime, false, false);
-            for (androidx.media3.exoplayer.mediacodec.MediaCodecInfo info : infos) {
-                if (info.hardwareAccelerated) return info.name;
+    private static String decoderName(Kind kind, String mime) {
+        for (String[] entry : hardwareDecoders()) {
+            if (entry == null || entry.length == 0 || entry[0] == null) continue;
+            if (kind != Kind.AVS_PLUS && isMStar(entry[0])) continue;
+            for (int i = 1; i < entry.length; i++) {
+                if (mime.equals(entry[i])) return entry[0];
             }
-            return infos.isEmpty() ? null : infos.get(0).name;
-        } catch (Exception e) {
-            return null;
         }
+        return null;
+    }
+
+    private static boolean isMStar(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.startsWith("omx.ms.") || lower.startsWith("c2.ms.");
     }
 
     @Nullable
     private static String probe(Kind kind) {
-        // Hardware decoders only: a software AVS decoder would not keep up
-        // with a TV picture, and must not shadow the chip.
+        return chooseMime(kind, hardwareDecoders());
+    }
+
+    /**
+     * The box's hardware decoders as {name, supported types...},
+     * scanned once and cached. Alias entries are included
+     * (ALL_CODECS): some vendors register the AVS decoder only as
+     * an alias of a unified component, and REGULAR_CODECS hid it.
+     * Hardware-only: a software AVS decoder would not keep up
+     * with a TV picture, and must not shadow the chip. Vendor
+     * components are the chip decoder; that is the whole point of
+     * labelling the track with their registered MIME type.
+     */
+    private static synchronized List<String[]> hardwareDecoders() {
+        if (hardwareCache != null) return hardwareCache;
         List<String[]> hardware = new ArrayList<>();
         try {
             MediaCodecInfo[] codecInfos =
-                    new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
-            if (codecInfos == null) return null;
-            for (MediaCodecInfo info : codecInfos) {
-                if (info == null || info.isEncoder() || info.getName() == null) continue;
-                String[] types = info.getSupportedTypes();
-                if (types == null) continue;
-                List<String> lowered = new ArrayList<>(types.length);
-                boolean hardwareAccelerated = false;
-                for (String type : types) {
-                    if (type == null) continue;
-                    String mime = type.toLowerCase(Locale.ROOT);
-                    lowered.add(mime);
-                    if (!hardwareAccelerated) {
-                        try {
-                            for (androidx.media3.exoplayer.mediacodec.MediaCodecInfo decoder
-                                    : MediaCodecUtil.getDecoderInfos(mime, false, false)) {
-                                if (decoder.name.equals(info.getName()) && decoder.hardwareAccelerated) {
-                                    hardwareAccelerated = true;
-                                    break;
-                                }
-                            }
-                        } catch (Exception ignored) {
-                        }
+                    new MediaCodecList(MediaCodecList.ALL_CODECS).getCodecInfos();
+            if (codecInfos != null) {
+                for (MediaCodecInfo info : codecInfos) {
+                    if (info == null || info.isEncoder() || info.getName() == null) continue;
+                    String[] types = info.getSupportedTypes();
+                    if (types == null) continue;
+                    List<String> lowered = new ArrayList<>(types.length);
+                    for (String type : types) {
+                        if (type != null) lowered.add(type.toLowerCase(Locale.ROOT));
                     }
-                }
-                if (hardwareAccelerated) {
+                    if (!isHardwareAccelerated(info, lowered)) continue;
                     String[] entry = new String[lowered.size() + 1];
                     entry[0] = info.getName();
                     for (int i = 0; i < lowered.size(); i++) entry[i + 1] = lowered.get(i);
                     hardware.add(entry);
                 }
             }
-            return chooseMime(kind, hardware);
         } catch (Exception e) {
             Log.w(TAG, "MediaCodecList probe failed", e);
-            return null;
         }
+        return hardwareCache = hardware;
+    }
+
+    private static boolean isHardwareAccelerated(MediaCodecInfo info, List<String> types) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                if (info.isHardwareAccelerated()) return true;
+            } catch (Exception ignored) {
+            }
+        }
+        // Pre-Q (and as a cross-check): media3's own classification.
+        // Alias entries report the canonical component name there,
+        // so match that too, not only the alias name.
+        String canonical = null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                canonical = info.getCanonicalName();
+            } catch (Exception ignored) {
+            }
+        }
+        for (String mime : types) {
+            try {
+                for (androidx.media3.exoplayer.mediacodec.MediaCodecInfo decoder
+                        : MediaCodecUtil.getDecoderInfos(mime, false, false)) {
+                    if (decoder.hardwareAccelerated
+                            && (decoder.name.equals(info.getName())
+                            || decoder.name.equals(canonical))) {
+                        return true;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return false;
     }
 
     /**
@@ -285,6 +341,24 @@ final class AvsHardware {
      */
     @Nullable
     static String chooseMime(Kind kind, List<String[]> hardware) {
+        // MStar AVS2/AVS3 never opens through MediaCodec (the HAL
+        // crashes mediaserver; the system-player route handles
+        // those channels). Exclude MStar components entirely for
+        // AVS2/AVS3, including the generic video/avs fallback:
+        // labelling an AVS2 stream video/avs because only
+        // OMX.MS.AVS.Decoder registered it bypassed the avs2-mime
+        // guard in hardwareFirst and opened the MStar HAL anyway.
+        // AVS+ keeps MStar: OMX.MS.AVS.Decoder is its decoder.
+        if (kind != Kind.AVS_PLUS) {
+            List<String[]> safe = new ArrayList<>();
+            for (String[] entry : hardware) {
+                if (entry == null || entry.length == 0 || entry[0] == null
+                        || !isMStar(entry[0])) {
+                    safe.add(entry);
+                }
+            }
+            hardware = safe;
+        }
         List<String> types = new ArrayList<>();
         for (String[] entry : hardware) {
             if (entry == null) continue;
@@ -374,12 +448,21 @@ final class AvsHardware {
             infos = safe;
         }
         if (infos.size() < 2) return infos;
+        // Order: non-MStar hardware, MStar hardware, software. A
+        // generic video/avs label can still be an AVS2/AVS3 stream
+        // (unified decoder registration), and the selector only
+        // sees the MIME type, not the kind; MStar must not be the
+        // first component opened for it when another vendor
+        // decoder exists. It stays in the list (decoder fallback)
+        // because for AVS+ on TCL it is the decoder.
         List<androidx.media3.exoplayer.mediacodec.MediaCodecInfo> reordered =
                 new ArrayList<>(infos.size());
         for (androidx.media3.exoplayer.mediacodec.MediaCodecInfo info : infos) {
-            if (info.hardwareAccelerated) reordered.add(info);
+            if (info.hardwareAccelerated && !isMStar(info.name)) reordered.add(info);
         }
-        if (reordered.isEmpty() || reordered.size() == infos.size()) return infos;
+        for (androidx.media3.exoplayer.mediacodec.MediaCodecInfo info : infos) {
+            if (info.hardwareAccelerated && isMStar(info.name)) reordered.add(info);
+        }
         for (androidx.media3.exoplayer.mediacodec.MediaCodecInfo info : infos) {
             if (!info.hardwareAccelerated) reordered.add(info);
         }

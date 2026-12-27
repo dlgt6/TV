@@ -98,14 +98,28 @@ public class YouTube implements Source.Extractor {
     private static String playbackFormat(Media info, String url) {
         if (url.startsWith("data:")) return MimeTypes.APPLICATION_MPD;
         if (info.live() == null) return null;
-        String lower = url.toLowerCase(Locale.ROOT);
-        // Labelling a live HLS manifest as DASH sends the playlist
-        // text to the MPD XML parser (Manifest Malformed); cover the
-        // googlevideo hls_variant/hls_playlist path spellings as well
-        // as the /api/manifest/hls one.
-        return lower.contains(".m3u8") || lower.contains("manifest/hls")
-                || lower.contains("/hls_variant/") || lower.contains("/hls_playlist/")
-                ? MimeTypes.APPLICATION_M3U8 : MimeTypes.APPLICATION_MPD;
+        // Path only, never the query: a signed query mentioning
+        // ".m3u8" must not relabel a DASH manifest HLS (or vice
+        // versa). Cover the googlevideo hls_variant/hls_playlist
+        // path spellings as well as /api/manifest/hls and
+        // /api/manifest/dash.
+        String path = Uri.parse(url).getPath();
+        String lower = path == null ? "" : path.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".m3u8") || lower.contains(".m3u8/")
+                || lower.contains("/manifest/hls") || lower.contains("/hls_variant/")
+                || lower.contains("/hls_playlist/")) {
+            return MimeTypes.APPLICATION_M3U8;
+        }
+        if (lower.endsWith(".mpd") || lower.contains(".mpd/")
+                || lower.contains("/manifest/dash")) {
+            return MimeTypes.APPLICATION_MPD;
+        }
+        // Unknown live spelling: leave unlabelled instead of
+        // guessing DASH -- a wrong MPD label sends playlist text
+        // to the XML parser (Manifest Malformed) with no recovery,
+        // while the content-type resolver identifies an unlabelled
+        // manifest from its head bytes.
+        return null;
     }
 
     private Playback resolve(Media info, boolean offerQualities) throws Exception {

@@ -32,13 +32,32 @@ public final class PlaybackLog {
     private static volatile JsonObject lastError;
 
     public static JsonObject capture(PlayerManager manager) {
+        return capture(manager, true);
+    }
+
+    /**
+     * Error-path snapshot: only the player state that recovery is
+     * about to change, taken synchronously on the playback thread.
+     * Memory / audio-output enumeration is binder work that used
+     * to delay refresh / next-line recovery; recordError adds it
+     * back asynchronously, so the stored error log is unchanged.
+     */
+    public static JsonObject captureForError(PlayerManager manager) {
+        return capture(manager, false);
+    }
+
+    private static JsonObject capture(PlayerManager manager, boolean includeSystem) {
         JsonObject body = new JsonObject();
         addCaptureTime(body, System.currentTimeMillis(), TimeZone.getDefault());
         body.addProperty("elapsedRealtimeMs", SystemClock.elapsedRealtime());
-        body.add("memory", memory());
-        body.add("availableAudioOutputs", audioOutputs(App.get().getSystemService(AudioManager.class)));
+        if (includeSystem) addSystem(body);
         addPlayer(body, manager);
         return body;
+    }
+
+    private static void addSystem(JsonObject body) {
+        body.add("memory", memory());
+        body.add("availableAudioOutputs", audioOutputs(App.get().getSystemService(AudioManager.class)));
     }
 
     static void addCaptureTime(JsonObject body, long timeMillis, TimeZone zone) {
@@ -115,6 +134,7 @@ public final class PlaybackLog {
 
     private static void recordErrorNow(JsonObject playback, PlaybackException error) {
         JsonObject body = playback.deepCopy();
+        if (!body.has("memory")) addSystem(body);
         body.addProperty("errorCode", error.errorCode);
         body.addProperty("errorCodeName", error.getErrorCodeName());
         body.addProperty("errorElapsedRealtimeMs", error.timestampMs);

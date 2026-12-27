@@ -47,12 +47,17 @@ public class OkHttp {
     private OkProxySelector selector;
     private OkHttpClient client;
     private OkHttpClient player;
-    // Final host:port the player client last landed on after
-    // redirects (the real CDN edge, not the playlist's raw host).
-    // Neighbour-channel warm-up uses it so DNS+TCP warm hits the
-    // server the next zap will actually connect to.
+    // Final scheme/host:port the player client last landed on
+    // after redirects (the real CDN edge, not the playlist's raw
+    // host). Neighbour-channel warm-up uses it so the pooled
+    // connection warm hits the server the next zap will actually
+    // connect to.
+    private static volatile String lastPlayerScheme;
     private static volatile String lastPlayerHost;
     private static volatile int lastPlayerPort;
+    // Marker header on warm-up requests: they must not overwrite
+    // the last-landed CDN host above with a neighbour's raw host.
+    private static final String WARM_HEADER = "X-FongMi-Warm";
 
     public static OkHttp get() {
         return Loader.INSTANCE;
@@ -103,11 +108,16 @@ public class OkHttp {
         //
         // No blanket callTimeout: a progressive TS/FLV live stream
         // is one long call and a total cap would cut a healthy
-        // picture. Only HLS manifests (.m3u8/.m3u) get a 12s call
-        // cap -- a dribbling manifest never trips the read
-        // inactivity timeout and otherwise hangs the tune. DASH
-        // manifests (.mpd) are deliberately not capped: the MPD
-        // path must not change.
+        // picture. Only HLS manifests (.m3u8/.m3u) get the short
+        // startup timeouts -- connect 6s / read 12s / call 12s: a
+        // dribbling manifest never trips the read inactivity
+        // timeout and otherwise hangs the tune. Scoped to the
+        // manifest request only, because this client also carries
+        // DASH/DRM/VOD traffic whose segments cannot be told apart
+        // from live ones by path; the MPD/DRM path must not change,
+        // so its connect/read stay 8s/20s. Plain-live startup is
+        // additionally bounded by the player's 5s first-manifest
+        // and 8s first-frame watchdogs.
         //
         // The dispatcher limits only govern async calls (streaming
         // loads execute synchronously and are unaffected); widen
@@ -123,13 +133,23 @@ public class OkHttp {
                 .addInterceptor(chain -> {
                     String path = chain.request().url().encodedPath().toLowerCase(java.util.Locale.ROOT);
                     Response response = path.endsWith(".m3u8") || path.endsWith(".m3u")
-                            ? chain.withCallTimeout(12, TimeUnit.SECONDS).proceed(chain.request())
+                            ? chain.withConnectTimeout(6, TimeUnit.SECONDS)
+                                    .withReadTimeout(12, TimeUnit.SECONDS)
+                                    .withCallTimeout(12, TimeUnit.SECONDS)
+                                    .proceed(chain.request())
                             : chain.proceed(chain.request());
-                    lastPlayerHost = response.request().url().host();
-                    lastPlayerPort = response.request().url().port();
+                    if (chain.request().header(WARM_HEADER) == null) {
+                        lastPlayerScheme = response.request().url().scheme();
+                        lastPlayerHost = response.request().url().host();
+                        lastPlayerPort = response.request().url().port();
+                    }
                     return response;
                 })
                 .build();
+    }
+
+    public static String lastPlayerScheme() {
+        return lastPlayerScheme;
     }
 
     public static String lastPlayerHost() {
@@ -138,6 +158,44 @@ public class OkHttp {
 
     public static int lastPlayerPort() {
         return lastPlayerPort;
+    }
+
+    /**
+     * Warm the player client's connection pool for an origin
+     * (scheme://host:port): a short HEAD on the root path, so DNS
+     * (through the configured DoH resolver), TCP and TLS are done
+     * and the keep-alive connection is pooled for the next zap's
+     * manifest/segment request to the same origin. A bare socket
+     * connect is not pooled by OkHttp and warmed nothing but the
+     * system DNS cache. The stream URL itself is never requested,
+     * so single-connection / single-use-token accounts are not
+     * disturbed; a 403/404/405 root still leaves a pooled
+     * connection when the server keeps it alive.
+     */
+    public static void warmPlayerConnection(String scheme, String host, int port) {
+        if (host == null || port <= 0) return;
+        if (!"http".equals(scheme) && !"https".equals(scheme)) return;
+        HttpUrl url;
+        try {
+            url = new HttpUrl.Builder().scheme(scheme).host(host).port(port).build();
+        } catch (RuntimeException e) {
+            return;
+        }
+        Request request = new Request.Builder().url(url).head()
+                .header(WARM_HEADER, "1").build();
+        player().newBuilder()
+                .connectTimeout(1_500, TimeUnit.MILLISECONDS)
+                .callTimeout(2_500, TimeUnit.MILLISECONDS)
+                .build().newCall(request).enqueue(new okhttp3.Callback() {
+                    @Override
+                    public void onFailure(Call call, java.io.IOException e) {
+                    }
+
+                    @Override
+                    public void onResponse(Call call, Response response) {
+                        response.close();
+                    }
+                });
     }
 
     public static Call.Factory player(Auth.Context auth) {

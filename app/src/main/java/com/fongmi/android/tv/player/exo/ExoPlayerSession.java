@@ -302,23 +302,22 @@ final class ExoPlayerSession {
     }
 
     /**
-     * The delay between load retries is capped at 1s. The stock
-     * policy backs off several seconds per retry, so a transient
-     * segment/manifest failure at startup (live-edge segment not
-     * yet published, gateway hiccup) turns into many seconds of
-     * spinner even though the next attempt would succeed
-     * immediately. Fatal errors (C.TIME_UNSET) are unchanged, as
-     * is DRM handling (licence loads do not go through this
-     * policy).
+     * Plain live only (fastFailLive, set per media item by the
+     * engine): the delay between load retries is capped at 1s and
+     * the minimum loadable retry count drops to 1. The stock
+     * policy backs off several seconds per retry and re-runs a
+     * dead manifest/segment host three more times inside every
+     * serial fallback path, which is the retry stacking behind
+     * the ten-plus spinner rounds; one fast retry still covers a
+     * transient hiccup (live-edge segment not yet published,
+     * gateway hiccup), and the tune budget / alternate line is
+     * the next chance.
      *
-     * Plain live (fastFailLive, set per media item by the engine)
-     * additionally drops the minimum loadable retry count to 1:
-     * the stock count re-runs a dead manifest/segment host three
-     * more times inside every serial fallback path, which is the
-     * retry stacking behind the ten-plus spinner rounds. One
-     * retry still covers a transient hiccup, and the tune budget
-     * / alternate line is the next chance. DASH/MPD, DRM, SABR
-     * and VOD keep the stock retry count exactly.
+     * Both caps are scoped to plain live: a global delay cap (or
+     * a global super(1) retry count) would also change DASH/MPD,
+     * DRM, SABR and VOD retry behaviour, and the N1 MPD path must
+     * not change. Those keep the stock policy exactly, fatal
+     * errors (C.TIME_UNSET) included.
      */
     private static final class FastRetryLoadErrorHandlingPolicy extends DefaultLoadErrorHandlingPolicy {
 
@@ -336,7 +335,8 @@ final class ExoPlayerSession {
         @Override
         public long getRetryDelayMsFor(@NonNull LoadErrorHandlingPolicy.LoadErrorInfo info) {
             long delay = super.getRetryDelayMsFor(info);
-            return delay == C.TIME_UNSET ? delay : Math.min(delay, MAX_RETRY_DELAY_MS);
+            if (!fastFailLive || delay == C.TIME_UNSET) return delay;
+            return Math.min(delay, MAX_RETRY_DELAY_MS);
         }
     }
 }

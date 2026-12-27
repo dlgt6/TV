@@ -32,9 +32,18 @@ public class LiveApi {
     }
 
     public static boolean parseXml(@NonNull Live item) {
-        boolean parsed = false;
-        for (String url : item.getEpgXml()) parsed |= startXml(item, url);
-        return parsed;
+        // Background priority, same as EpgLoader: XMLTV download +
+        // parse is heavy CPU/IO alongside channel startup and must
+        // yield to demux/decode/first picture on a low-end box.
+        int priority = android.os.Process.getThreadPriority(android.os.Process.myTid());
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        try {
+            boolean parsed = false;
+            for (String url : item.getEpgXml()) parsed |= startXml(item, url);
+            return parsed;
+        } finally {
+            android.os.Process.setThreadPriority(priority);
+        }
     }
 
     @NonNull

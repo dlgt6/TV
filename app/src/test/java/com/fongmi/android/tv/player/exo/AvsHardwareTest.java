@@ -46,6 +46,13 @@ public class AvsHardwareTest {
         assertEquals(AvsHardware.Kind.AVS2,
                 AvsHardware.kindForPmt(0xD2, descriptor("AVSV")));
         assertNull(AvsHardware.kindForPmt(0x06, descriptor("HDMV")));
+        // AVS2 video descriptor (tag 0x40): trusted only on a
+        // private stream_type, never on a standard entry.
+        byte[] avs2Descriptor = new byte[]{0x40, 2, 0x22, 0x10};
+        assertEquals(AvsHardware.Kind.AVS2, AvsHardware.kindForPmt(0x06, avs2Descriptor));
+        assertEquals(AvsHardware.Kind.AVS2, AvsHardware.kindForPmt(0xD2, avs2Descriptor));
+        assertNull(AvsHardware.kindForPmt(0x1B, avs2Descriptor));
+        assertNull(AvsHardware.kindForPmt(0x06, new byte[]{0x40, 4, 0x22}));
         // Truncated / malformed descriptor lists must not crash or match.
         assertNull(AvsHardware.kindForPmt(0x06, new byte[]{0x05, 4, 'A', 'V'}));
         assertNull(AvsHardware.kindForPmt(0x06, new byte[]{0x05}));
@@ -83,6 +90,18 @@ public class AvsHardwareTest {
                 List.of(new String[]{"OMX.vendor.cavs.decoder", "video/avs2"})));
         assertNull(AvsHardware.chooseMime(AvsHardware.Kind.AVS2,
                 List.of(new String[]{"OMX.vendor.avs2.decoder", "video/avs3"})));
+        // MStar never labels AVS2/AVS3, not even through the
+        // generic video/avs fallback (HAL crashes mediaserver;
+        // the system-player route handles those channels).
+        assertNull(AvsHardware.chooseMime(AvsHardware.Kind.AVS2,
+                List.of(new String[]{"OMX.MS.AVS2.Decoder", "video/avs2"})));
+        assertNull(AvsHardware.chooseMime(AvsHardware.Kind.AVS2,
+                List.of(new String[]{"OMX.MS.AVS.Decoder", "video/avs"})));
+        assertNull(AvsHardware.chooseMime(AvsHardware.Kind.AVS3,
+                List.of(new String[]{"c2.ms.avs.decoder", "video/avs"})));
+        // AVS+ keeps the MStar decoder.
+        assertEquals("video/avs", AvsHardware.chooseMime(AvsHardware.Kind.AVS_PLUS,
+                List.of(new String[]{"OMX.MS.AVS.Decoder", "video/avs"})));
     }
 
     @Test

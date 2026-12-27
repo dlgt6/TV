@@ -5,15 +5,22 @@ import android.text.TextUtils;
 
 import com.github.catvod.net.OkHttp;
 
-import java.net.InetSocketAddress;
-import java.net.Socket;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
-/** DNS + bare TCP warm for neighbour channels; no HTTP request. */
+/**
+ * Neighbour-channel connection warm-up: pooled DNS+TCP+TLS for
+ * the neighbour's origin and for the CDN edge the player last
+ * landed on after redirects. No stream URL is ever requested.
+ */
 public final class NeighborWarm {
 
-    private static final ExecutorService EXECUTOR = Executors.newFixedThreadPool(2);
+    // One warm per origin per window: zapping back and forth
+    // between two channels must not HEAD the same roots on every
+    // selection. Pooled connections live ~5 minutes by default;
+    // 30s keeps the warm fresh without chatter.
+    private static final long WARM_WINDOW_MS = 30_000;
+    private static final Map<String, Long> WARMED_AT = new ConcurrentHashMap<>();
 
     private NeighborWarm() {
     }
@@ -26,25 +33,27 @@ public final class NeighborWarm {
         String host = uri.getHost();
         if (host == null) return;
         int port = uri.getPort() > 0 ? uri.getPort() : ("https".equals(scheme) ? 443 : 80);
-        connect(host, port);
+        warmOrigin(scheme, host, port);
         // IPTV links commonly 302 once or twice to a CDN edge, so
         // warming only the playlist's raw host misses the server
         // the zap actually connects to. Also warm the final
-        // host:port the player client last landed on after
-        // redirects (same provider, usually same edge). Still
-        // DNS + bare TCP only -- no stream connection is opened,
-        // so single-connection accounts are not disturbed.
+        // origin the player client last landed on after redirects
+        // (same provider, usually same edge).
+        String cdnScheme = OkHttp.lastPlayerScheme();
         String cdnHost = OkHttp.lastPlayerHost();
         int cdnPort = OkHttp.lastPlayerPort();
-        if (cdnHost != null && cdnPort > 0 && !(cdnHost.equals(host) && cdnPort == port)) connect(cdnHost, cdnPort);
+        if (cdnScheme != null && cdnHost != null && cdnPort > 0) {
+            warmOrigin(cdnScheme, cdnHost, cdnPort);
+        }
     }
 
-    private static void connect(String host, int port) {
-        EXECUTOR.execute(() -> {
-            try (Socket socket = new Socket()) {
-                socket.connect(new InetSocketAddress(host, port), 1_500);
-            } catch (Exception ignored) {
-            }
-        });
+    private static void warmOrigin(String scheme, String host, int port) {
+        String key = scheme + "://" + host + ":" + port;
+        long now = android.os.SystemClock.elapsedRealtime();
+        Long warmedAt = WARMED_AT.get(key);
+        if (warmedAt != null && now - warmedAt < WARM_WINDOW_MS) return;
+        if (WARMED_AT.size() > 64) WARMED_AT.clear();
+        WARMED_AT.put(key, now);
+        OkHttp.warmPlayerConnection(scheme, host, port);
     }
 }

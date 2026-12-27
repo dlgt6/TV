@@ -185,9 +185,13 @@ public class PlayerManager implements ParseCallback {
     // LIVE_STARTUP_WATCHDOG_MS and at whatever budget remains,
     // instead of every fallback re-arming a fresh 15s -- that
     // re-arming is what turned a dead channel into ten-plus
-    // spinner rounds. The window resets once playback reaches
-    // READY or after it expires, so a later manual zap is never
-    // blocked by an old tune.
+    // spinner rounds. The window resets once a first frame has
+    // actually rendered (or an audio-only stream reaches READY)
+    // or after it expires, so a later manual zap is never blocked
+    // by an old tune. READY-but-black deliberately does not reset
+    // it: that used to hand the graded first-frame refresh (and
+    // any error refresh / rebuffer watchdog after it) a fresh
+    // 12s, stacking recovery rounds past the tune budget.
     private static final long LIVE_STARTUP_WATCHDOG_MS = 8_000;
     private static final long LIVE_TUNE_BUDGET_MS = 12_000;
     private static final long LIVE_REBUFFER_WATCHDOG_MS = Constant.TIMEOUT_PLAY;
@@ -215,6 +219,32 @@ public class PlayerManager implements ParseCallback {
     private boolean firstFrameRendered;
     private long firstFrameAttempt;
     @Nullable private String firstFrameRefreshUrl;
+    // StartupMetrics (plain live only, log-only, no URL/token):
+    // per-tune stage timings so a slow zap can be attributed from
+    // logcat -- resolve/start -> tracks -> READY -> first frame,
+    // across serial fallbacks inside one tune budget window.
+    // metricsStartMs is 0 when no tune is being measured (VOD,
+    // DASH/DRM/SABR, or after the first frame was logged).
+    private long metricsStartMs;
+    private long metricsTracksMs;
+    private long metricsReadyMs;
+
+    private void metricsStage(boolean tracks, boolean ready) {
+        if (metricsStartMs == 0 || !isFastFailLive()) return;
+        long elapsed = SystemClock.elapsedRealtime() - metricsStartMs;
+        if (tracks && metricsTracksMs == 0) metricsTracksMs = elapsed;
+        if (ready && metricsReadyMs == 0) metricsReadyMs = elapsed;
+    }
+
+    private void metricsFirstFrame(boolean nativeRoute) {
+        if (metricsStartMs == 0 || !isFastFailLive()) return;
+        Log.i("TV-Playback", "event=startupMetrics native=" + nativeRoute
+                + " tracksMs=" + metricsTracksMs + " readyMs=" + metricsReadyMs
+                + " firstFrameMs=" + (SystemClock.elapsedRealtime() - metricsStartMs));
+        metricsStartMs = 0;
+        metricsTracksMs = 0;
+        metricsReadyMs = 0;
+    }
     private Result browseResult;
     private boolean browsePreparing;
     private boolean browseItemReady;
@@ -2247,7 +2277,8 @@ public class PlayerManager implements ParseCallback {
     }
 
     private void onPlayTimeout() {
-        Log.w("TV-Playback", "event=playTimeout fastFailLive=" + isFastFailLive() + " tuneElapsedMs=" + (liveTuneStartMs == 0 ? -1 : SystemClock.elapsedRealtime() - liveTuneStartMs));
+        Log.w("TV-Playback", "event=playTimeout fastFailLive=" + isFastFailLive() + " tuneElapsedMs=" + (liveTuneStartMs == 0 ? -1 : SystemClock.elapsedRealtime() - liveTuneStartMs)
+                + " metricsTracksMs=" + metricsTracksMs + " metricsReadyMs=" + metricsReadyMs);
         if (isFastFailLive() && !nativeActive) NativeLiveRoute.learnFailure(spec, NativeLiveRoute.ENGINE_EXO);
         // Release first (loaders/connection/native park via stop),
         // then the error path may open the next line.
@@ -2320,7 +2351,14 @@ public class PlayerManager implements ParseCallback {
         // until it actually renders. refreshAttempted alone cannot
         // cap this -- READY resets it, and a READY-but-black loop
         // would refresh forever without reaching the error card.
-        if (!avs && spec != null && spec.getUrl() != null && !spec.getUrl().equals(firstFrameRefreshUrl)) {
+        // The refresh runs inside whatever tune budget remains
+        // (READY-but-black no longer resets it); with under a
+        // second left it cannot produce a picture, so spend the
+        // recovery on the next line instead of stacking a fresh
+        // window on the same dead line.
+        long budgetRemainingMs = liveTuneStartMs == 0 ? LIVE_TUNE_BUDGET_MS
+                : LIVE_TUNE_BUDGET_MS - (SystemClock.elapsedRealtime() - liveTuneStartMs);
+        if (!avs && budgetRemainingMs >= 1_000 && spec != null && spec.getUrl() != null && !spec.getUrl().equals(firstFrameRefreshUrl)) {
             firstFrameRefreshUrl = spec.getUrl();
             refreshAttempted = true;
             Log.w("TV-Playback", "event=playTimeoutRefresh stage=noFirstFrame");
@@ -2382,7 +2420,10 @@ public class PlayerManager implements ParseCallback {
     // (refresh / alternate line, itself budget-capped). Plain
     // live only -- DASH/DRM/VOD buffering behaviour is unchanged.
     private void watchLiveRebuffer() {
-        if (!liveTuneReady || !isFastFailLive() || !player.getPlayWhenReady()) return;
+        // Before the first frame the startup/first-frame watchdogs
+        // own recovery inside the tune budget; the 15s rebuffer
+        // watchdog must not stack on top of a READY-but-black tune.
+        if (!liveTuneReady || (!firstFrameRendered && hasVideoGroup()) || !isFastFailLive() || !player.getPlayWhenReady()) return;
         startupDeadlineMs = 0;
         startupTimeout.start(player, LIVE_REBUFFER_WATCHDOG_MS, this::onPlayTimeout);
     }
@@ -2531,7 +2572,15 @@ public class PlayerManager implements ParseCallback {
             // a serial fallback (refresh / alternate line) and
             // keeps counting against the same budget.
             long now = SystemClock.elapsedRealtime();
-            if (liveTuneReady || liveTuneStartMs == 0 || now - liveTuneStartMs >= LIVE_TUNE_BUDGET_MS) liveTuneStartMs = now;
+            if (liveTuneReady || liveTuneStartMs == 0 || now - liveTuneStartMs >= LIVE_TUNE_BUDGET_MS) {
+                liveTuneStartMs = now;
+                // Fresh tune window: restart the stage timings with
+                // it. Serial fallbacks inside the window keep the
+                // original start, so firstFrameMs is the whole zap.
+                metricsStartMs = isFastFailLive() ? now : 0;
+                metricsTracksMs = 0;
+                metricsReadyMs = 0;
+            }
             liveTuneReady = false;
         }
         if (newMedia && refreshAttempted) spec.refresh();
@@ -2552,7 +2601,7 @@ public class PlayerManager implements ParseCallback {
         }
         prepareMediaStart(newMedia, newContent);
         if (newMedia) playbackReporter.bind(spec.getPlaybackReporter(), spec.getKey());
-        if (prepare && startNativeLive()) {
+        if (prepare && startNativeLive(startPositionMs)) {
             notifyDanmakuSourceChanged();
             callback.onPrepare();
             return;
@@ -2571,8 +2620,14 @@ public class PlayerManager implements ParseCallback {
      * first, silent Exo fallback on failure/no picture. The native
      * instance and surface are kept across zaps (park on switch).
      */
-    private boolean startNativeLive() {
+    private boolean startNativeLive(long startPositionMs) {
         if (!PlayerSetting.isNativeLive()) return false;
+        // Catchup/timeshift must not enter the native route: the
+        // system player has no start position / RTSP clock range
+        // here, so it would silently play the live edge instead of
+        // the requested programme. Plain live starts unset.
+        if (spec == null || startPositionMs != C.TIME_UNSET || timeshift.isActive()
+                || spec.getRtspRange() != null) return false;
         if (!NativeLiveRoute.eligible(spec) || boundPlayerView == null) return false;
         // Codec first: unknown channels play on Exo immediately and
         // only switch here once AVS2/AVS3 is identified (learned
@@ -2593,6 +2648,7 @@ public class PlayerManager implements ParseCallback {
                 liveTuneStartMs = 0;
                 startupDeadlineMs = 0;
                 firstFrameRendered = true;
+                metricsFirstFrame(true);
                 NativeLiveRoute.learnRendered(spec, NativeLiveRoute.ENGINE_NATIVE);
                 startupTimeout.cancel();
                 refreshAttempted = false;
@@ -2629,7 +2685,7 @@ public class PlayerManager implements ParseCallback {
                 if (NativeLiveRoute.isAvs2Or3(format.label, format.sampleMimeType, format.codecs)) {
                     NativeLiveRoute.learnAvs(spec);
                     Log.i("TV-Playback", "event=avsIdentifiedSwitchNative tuneElapsedMs=" + (liveTuneStartMs == 0 ? -1 : SystemClock.elapsedRealtime() - liveTuneStartMs));
-                    return startNativeLive();
+                    return startNativeLive(C.TIME_UNSET);
                 }
             }
         }
@@ -2648,7 +2704,9 @@ public class PlayerManager implements ParseCallback {
     }
 
     public void warmNeighbor(String url) {
-        if (!PlayerSetting.isNativeLive()) return;
+        // Neighbour warm-up is a generic zap optimisation (DNS +
+        // pooled connection), not part of the native route: it
+        // must not disappear when the user turns native live off.
         NeighborWarm.warm(url);
     }
 
@@ -3102,13 +3160,29 @@ public class PlayerManager implements ParseCallback {
             } else if (state == Player.STATE_BUFFERING) {
                 watchLiveRebuffer();
             } else if (state == Player.STATE_READY) {
-                liveTuneReady = true;
-                liveTuneStartMs = 0;
+                metricsStage(false, true);
+                // READY-but-black (Exo, plain live, video group
+                // present, nothing rendered yet) is not a finished
+                // tune: keep the budget window so the first-frame
+                // graded recovery and any error refresh stay inside
+                // it. Audio-only (no video group), mpv, VOD and
+                // DASH/DRM/SABR keep the established READY reset;
+                // onRenderedFirstFrame finishes a deferred tune.
+                boolean awaitingFirstFrame = engine != null
+                        && engine.getType() == PlayerEngine.Type.EXO
+                        && isFastFailLive() && !firstFrameRendered && hasVideoGroup();
+                if (!awaitingFirstFrame) {
+                    liveTuneReady = true;
+                    liveTuneStartMs = 0;
+                }
                 startupDeadlineMs = 0;
                 liveSubtitleTranslation.onInputChanged();
                 attemptLiveTranslationRestart();
                 attemptAutoLocalSpeech();
-                refreshAttempted = false;
+                // READY-but-black must not re-arm the error refresh
+                // either, or READY -> error -> refresh loops past
+                // every tune window on the same dead line.
+                if (!awaitingFirstFrame) refreshAttempted = false;
                 MediaItem item = player.getCurrentMediaItem();
                 if (item != null && spec != null && Objects.equals(item.mediaId, spec.getKey())) retainSubtitlePublications();
             }
@@ -3118,6 +3192,13 @@ public class PlayerManager implements ParseCallback {
         public void onRenderedFirstFrame() {
             firstFrameRendered = true;
             firstFrameRefreshUrl = null;
+            // A pictured frame finishes the tune READY deferred.
+            if (isFastFailLive()) {
+                liveTuneReady = true;
+                liveTuneStartMs = 0;
+                refreshAttempted = false;
+            }
+            metricsFirstFrame(false);
             // Learn only on an actual picture, not on READY: a
             // READY-but-black attempt must count as failure, not
             // clear the failure table as a success.
@@ -3127,6 +3208,7 @@ public class PlayerManager implements ParseCallback {
         @Override
         public void onTracksChanged(@NonNull Tracks tracks) {
             if (tracks.isEmpty()) return;
+            metricsStage(true, false);
             if (maybeSwitchToNativeForAvs(tracks)) return;
             boolean initialize = !initTrack;
             if (initialize) {
@@ -3145,7 +3227,18 @@ public class PlayerManager implements ParseCallback {
         public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
             // Resuming after saving speech settings while paused at
             // STATE_READY fires no state/tracks event.
-            if (playWhenReady) attemptAutoLocalSpeech();
+            if (!playWhenReady) return;
+            attemptAutoLocalSpeech();
+            // Resuming a READY-but-black tune: the first-frame
+            // deadline fired (and stood down) while paused, so
+            // re-arm it for whatever budget remains instead of
+            // sitting black with no watchdog.
+            if (isFastFailLive() && !firstFrameRendered && hasVideoGroup()
+                    && player != null && player.getPlaybackState() == Player.STATE_READY) {
+                long remaining = liveTuneStartMs == 0 ? LIVE_STARTUP_WATCHDOG_MS
+                        : LIVE_TUNE_BUDGET_MS - (SystemClock.elapsedRealtime() - liveTuneStartMs);
+                scheduleFirstFrameCheck(Math.max(1_000, Math.min(LIVE_STARTUP_WATCHDOG_MS, remaining)));
+            }
         }
 
         @Override
@@ -3154,7 +3247,7 @@ public class PlayerManager implements ParseCallback {
             // line; carry translation over instead of dropping it.
             if (isLiveTranslationContext()) captureLiveTranslationCarry();
             cancelSubtitleTranslation();
-            PlaybackLog.recordError(PlaybackLog.capture(PlayerManager.this), e);
+            PlaybackLog.recordError(PlaybackLog.captureForError(PlayerManager.this), e);
             if (LogSession.get().isRunning()) Log.e("TV-Playback", "player=" + Integer.toHexString(System.identityHashCode(player)) + " event=playerError playbackId=" + playbackId + " attempt=" + playbackAttempt + " code=" + e.getErrorCodeName());
             if (spec == null) return;
             clearPreload();

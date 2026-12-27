@@ -94,7 +94,11 @@ public class LiveViewModel extends ViewModel implements LiveDataSource {
     }
 
     public void parseXml(Live item) {
-        execute(TaskType.XML, () -> LiveApi.parseXml(item), xml::postValue, error -> xml.postValue(false));
+        // Large pool, like per-channel EPG: a full XMLTV download
+        // + parse is background guide work and must not occupy a
+        // shared-pool slot the zap URL resolve queues on.
+        tasks.executeLarge(TaskType.XML, TaskType.XML.timeout,
+                () -> LiveApi.parseXml(item), xml::postValue, error -> xml.postValue(false));
     }
 
     public void getEpg(Channel item) {
